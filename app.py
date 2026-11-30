@@ -2229,6 +2229,7 @@ def media_tree():
 
 import baidu_forum
 import bt0_library
+import grab4k
 
 
 @app.route('/baidu')
@@ -2339,10 +2340,10 @@ def baidu_test():
 
 @app.route('/baidu/search_all', methods=['POST'])
 def baidu_search_all():
-    """一次性并行查询三个来源，供前端分 tab 展示（不分页）
+    """一次性并行查询四个来源，供前端分 tab 展示（不分页）
 
     返回:
-        {success, local: {...}, bt0: {...}, remote: {...}}
+        {success, local: {...}, bt0: {...}, remote: {...}, grab4k: {...}}
     每个来源结构与 /baidu/search 相同（results/total_count/source）。
     """
     keyword = (request.form.get('keyword') or '').strip()
@@ -2350,7 +2351,7 @@ def baidu_search_all():
         return jsonify({'success': False, 'message': '请输入搜索关键词'})
 
     # 只查询前端勾选的来源；未传时默认全部（兼容旧调用）
-    all_sources = ('local', 'bt0', 'remote')
+    all_sources = ('local', 'bt0', 'remote', 'grab4k')
     raw_sources = (request.form.get('sources') or '').strip()
     selected = [s for s in all_sources if s in raw_sources.split(',')] if raw_sources else list(all_sources)
     if not selected:
@@ -2395,6 +2396,11 @@ def baidu_search_all():
         result['results'] = results[:40]
         return result
 
+    def _search_grab4k():
+        if not grab4k.is_available():
+            return {'results': [], 'total_count': 0, 'source': 'grab4k', 'disabled': True}
+        return grab4k.search(keyword, limit=80)
+
     out = {'success': True, 'keyword': keyword, 'sources': selected}
     for key in all_sources:
         if key not in selected:
@@ -2407,6 +2413,8 @@ def baidu_search_all():
             futures['bt0'] = pool.submit(_search_bt0)
         if 'remote' in selected:
             futures['remote'] = pool.submit(_search_remote)
+        if 'grab4k' in selected:
+            futures['grab4k'] = pool.submit(_search_grab4k)
         for key, fut in futures.items():
             try:
                 out[key] = fut.result(timeout=60)
@@ -2415,7 +2423,8 @@ def baidu_search_all():
                 out[key] = {'results': [], 'total_count': 0, 'source': key, 'error': str(e)}
     logger.info(
         f"[搜索] 关键词:{keyword} 来源:{','.join(selected)} 本地:{out['local'].get('total_count', 0)} "
-        f"2bt0:{out['bt0'].get('total_count', 0)} 论坛:{out['remote'].get('total_count', 0)}")
+        f"2bt0:{out['bt0'].get('total_count', 0)} 论坛:{out['remote'].get('total_count', 0)} "
+        f"Grab4K:{out['grab4k'].get('total_count', 0)}")
     return jsonify(out)
 
 

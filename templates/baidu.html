@@ -79,7 +79,7 @@
                 <i class="bi bi-search me-2"></i>搜索电影
             </div>
             <div class="card-body">
-                <div class="form-text mb-2">同时并行查询：本地数据库 / 2bt0 局域网资源库 / 论坛实时搜索（论坛需配置手动Cookie）。结果按来源分 tab 显示，不分页，列表内滚动查看，每个 tab 内可按清晰度筛选</div>
+                <div class="form-text mb-2">同时并行查询：本地数据库 / 2bt0 局域网资源库 / Grab4K 资源库 / 论坛实时搜索（论坛需配置手动Cookie）。结果按来源分 tab 显示，不分页，列表内滚动查看，每个 tab 内可按清晰度筛选</div>
                 <div class="input-group mb-3">
                     <input type="text" id="searchKeyword" class="form-control" placeholder="输入电影名称（中文或英文）" onkeydown="if(event.key==='Enter'){searchMovies();}">
                     <button onclick="searchMovies()" class="btn btn-primary" title="并行查询本地 / 2bt0 / 论坛，分 tab 展示">
@@ -98,6 +98,10 @@
                     <div class="form-check">
                         <input class="form-check-input" type="checkbox" value="remote" id="searchSrcRemote" checked>
                         <label class="form-check-label" for="searchSrcRemote"><i class="bi bi-globe2 me-1"></i>论坛实时</label>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" value="grab4k" id="searchSrcGrab4k" checked>
+                        <label class="form-check-label" for="searchSrcGrab4k"><i class="bi bi-collection-play me-1"></i>Grab4K 资源库</label>
                     </div>
                     <span class="form-text align-self-center">勾选要搜索的来源，可多选；未勾选的不查询</span>
                 </div>
@@ -443,10 +447,10 @@ async function testForumLogin() {
 }
 
 var searchKeyword = '';
-// 三个来源分开保存，各自一个 tab，不做前端分页
-var searchTabResults = {local: [], bt0: [], remote: []};
-var searchTabTotals = {local: 0, bt0: 0, remote: 0};
-var searchTabFilter = {local: '', bt0: '', remote: ''};
+// 四个来源分开保存，各自一个 tab，不做前端分页
+var searchTabResults = {local: [], bt0: [], remote: [], grab4k: []};
+var searchTabTotals = {local: 0, bt0: 0, remote: 0, grab4k: 0};
+var searchTabFilter = {local: '', bt0: '', remote: '', grab4k: ''};
 var searchActiveTab = 'local';
 
 function detectFormat(title) {
@@ -564,7 +568,8 @@ function renderSearchTabPane(key, meta) {
     var total = searchTabTotals[key] || list.length;
     var html = '<div data-search-tab-pane="' + key + '" style="display:' + (key === searchActiveTab ? '' : 'none') + ';">';
     if (list.length === 0) {
-        var tip = key === 'bt0' ? '2bt0 资源库未配置或未找到匹配' : '无结果';
+        var tip = key === 'bt0' ? '2bt0 资源库未配置或未找到匹配'
+            : (key === 'grab4k' ? 'Grab4K 资源库未上传或未找到匹配' : '无结果');
         return html + '<p class="text-muted text-center py-3 mb-0">' + tip + '</p></div>';
     }
     html += '<div class="d-flex gap-2 align-items-center flex-wrap mb-1">';
@@ -591,14 +596,15 @@ function renderSearchResultItem(key, r) {
     var sizeBadge = r.size ? '<span class="badge bg-secondary ms-1">' + escapeHtml(r.size) + '</span>' : '';
     var metaParts = [];
     if (r.forum) metaParts.push(escapeHtml(r.forum));
-    if (key !== 'bt0') {
+    if (key !== 'bt0' && key !== 'grab4k') {
         metaParts.push((r.replies || '0') + '回复', (r.views || '0') + '查看');
     }
     if (r.date) metaParts.push(escapeHtml(r.date));
     if (r.author) metaParts.push(escapeHtml(r.author));
     var directMagnet = r.magnet || '';
-    var sourceLabel = key === 'bt0' ? '2bt0 资源库' : (key === 'local' ? '本地数据库' : '论坛实时');
-    var sourceBadge = key === 'bt0' ? 'info' : (key === 'local' ? 'success' : 'warning text-dark');
+    var sourceLabel = key === 'bt0' ? '2bt0 资源库'
+        : (key === 'local' ? '本地数据库' : (key === 'grab4k' ? 'Grab4K 资源库' : '论坛实时'));
+    var sourceBadge = key === 'bt0' ? 'info' : (key === 'local' ? 'success' : (key === 'grab4k' ? 'primary' : 'warning text-dark'));
     var iid = searchItemId(key, tid);
     var magnetBtn = '<button class="btn btn-sm ' + (directMagnet ? 'btn-outline-info' : 'btn-outline-primary') +
         '" onclick="showSearchItemMagnet(\'' + key + '\', \'' + tidEsc + '\', this)" title="' +
@@ -659,7 +665,8 @@ async function searchMovies() {
         }
         var totalAll = ((result.local && result.local.total_count) || 0) +
                        ((result.bt0 && result.bt0.total_count) || 0) +
-                       ((result.remote && result.remote.total_count) || 0);
+                       ((result.remote && result.remote.total_count) || 0) +
+                       ((result.grab4k && result.grab4k.total_count) || 0);
         if (totalAll === 0) {
             el.innerHTML = '<div class="alert alert-info">未找到结果（已搜索勾选的来源）</div>';
             return;
@@ -667,28 +674,31 @@ async function searchMovies() {
         searchTabTotals = {
             local: (result.local && result.local.total_count) || 0,
             bt0: (result.bt0 && result.bt0.total_count) || 0,
-            remote: (result.remote && result.remote.total_count) || 0
+            remote: (result.remote && result.remote.total_count) || 0,
+            grab4k: (result.grab4k && result.grab4k.total_count) || 0
         };
         searchTabResults = {
             local: (result.local && result.local.results) || [],
             bt0: (result.bt0 && result.bt0.results) || [],
-            remote: (result.remote && result.remote.results) || []
+            remote: (result.remote && result.remote.results) || [],
+            grab4k: (result.grab4k && result.grab4k.results) || []
         };
         // 每条结果标记真实来源与清晰度
-        ['local', 'bt0', 'remote'].forEach(function(k) {
+        ['local', 'bt0', 'remote', 'grab4k'].forEach(function(k) {
             searchTabResults[k].forEach(function(r) {
                 r.source = k;
                 r._format = detectFormat(r.title || '');
             });
         });
-        searchTabFilter = {local: '', bt0: '', remote: ''};
+        searchTabFilter = {local: '', bt0: '', remote: '', grab4k: ''};
         var meta = {
             local: {label: '本地数据库', icon: 'bi-hdd-network', badge: 'success'},
             bt0: {label: '2bt0 资源库', icon: 'bi-database', badge: 'info'},
-            remote: {label: '论坛实时', icon: 'bi-globe2', badge: 'warning'}
+            remote: {label: '论坛实时', icon: 'bi-globe2', badge: 'warning'},
+            grab4k: {label: 'Grab4K 资源库', icon: 'bi-collection-play', badge: 'primary'}
         };
         // 只展示勾选来源的 tab
-        var order = ['local', 'bt0', 'remote'].filter(function(k) { return sources.indexOf(k) >= 0; });
+        var order = ['local', 'bt0', 'remote', 'grab4k'].filter(function(k) { return sources.indexOf(k) >= 0; });
         searchActiveTab = order[0] || 'local';
         for (var oi = 0; oi < order.length; oi++) {
             if (searchTabResults[order[oi]].length > 0) { searchActiveTab = order[oi]; break; }
@@ -732,7 +742,8 @@ async function batchFetchSearchMagnets(tabKey) {
         if (r.magnet) {
             // 本地库 / 资源库已缓存磁力，直接展示，无需远端请求
             cachedCount++;
-            var label = tabKey === 'bt0' ? '2bt0 资源库磁力' : '本地缓存磁力';
+            var label = tabKey === 'bt0' ? '2bt0 资源库磁力'
+                : (tabKey === 'grab4k' ? 'Grab4K 资源库磁力' : '本地缓存磁力');
             if (detailEl) detailEl.innerHTML = searchMagnetBlock(r.magnet, label + '（瞬间）');
             return;
         }
@@ -771,7 +782,9 @@ async function batchFetchSearchMagnets(tabKey) {
                 }
             }
             if (detailEl) {
-                var srcLabel = m.source === 'bt0' ? '2bt0 资源库磁力' : (m.source === 'local' ? '本地缓存磁力' : '论坛磁力');
+                var srcLabel = m.source === 'bt0' ? '2bt0 资源库磁力'
+                    : (m.source === 'local' ? '本地缓存磁力'
+                    : (m.source === 'grab4k' ? 'Grab4K 资源库磁力' : '论坛磁力'));
                 detailEl.innerHTML = searchMagnetBlock(m.magnet, srcLabel);
             }
         });
@@ -795,7 +808,8 @@ async function showSearchItemMagnet(tabKey, tid, btn) {
     if (!itemEl || !detailEl) return;
     var direct = itemEl.getAttribute('data-magnet') || '';
     if (direct) {
-        var cachedLabel = tabKey === 'bt0' ? '2bt0 资源库磁力' : '本地缓存磁力';
+        var cachedLabel = tabKey === 'bt0' ? '2bt0 资源库磁力'
+            : (tabKey === 'grab4k' ? 'Grab4K 资源库磁力' : '本地缓存磁力');
         detailEl.innerHTML = searchMagnetBlock(direct, cachedLabel + '（瞬间）');
         return;
     }

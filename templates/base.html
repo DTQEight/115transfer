@@ -1922,6 +1922,7 @@
                             '<div class="fw-bold small"><span class="badge bg-' + badgeColor + ' me-1">' + fmt + '</span>' + title + sizeBadge + '</div>' +
                             '<small class="text-muted"><span class="badge bg-' + meta.badge + ' me-1">来源：' + sourceLabel + '</span>' + escapeHtml(metaParts.join(' · ')) + '</small>' +
                         '</div>' +
+                        (key === 'grab4k' && r.link115 ? '<a class="badge bg-primary text-decoration-none me-1" href="' + escapeHtml(r.link115) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="打开115网盘链接转存">115</a>' : '') +
                         '<span class="badge ' + (directMagnet ? 'bg-success' : 'bg-info') + ' fetch-magnet-badge" title="' + magnetBtnTitle + '">' + (directMagnet ? '本地' : '获取') + '</span>' +
                     '</div>' +
                     '<div class="mt-1" id="' + did + '"></div>' +

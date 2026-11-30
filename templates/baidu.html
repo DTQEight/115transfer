@@ -612,6 +612,10 @@ function renderSearchResultItem(key, r) {
         (directMagnet ? '<i class="bi bi-check-circle ms-1"></i>' : '') + '</button>';
     var saveBtn = '<button class="btn btn-sm btn-outline-success" data-magnet="' + escapeHtml(directMagnet) +
         '" onclick="saveTo115(\'' + tidEsc + '\', this, this.dataset.magnet)" title="添加到115离线下载"><i class="bi bi-cloud-plus"></i></button>';
+    // Grab4K 资源库多数条目只有 115 转存链接（磁力在磁力文档里），单独给一个直达按钮
+    var link115Btn = (key === 'grab4k' && r.link115)
+        ? '<a class="btn btn-sm btn-outline-primary" href="' + escapeHtml(r.link115) + '" target="_blank" rel="noopener" title="打开115网盘链接转存"><i class="bi bi-box-arrow-up-right"></i></a>'
+        : '';
     return '<div class="list-group-item list-group-item-action search-item" data-format="' + escapeHtml(fmt) +
         '" data-title="' + title + '" data-source="' + key + '" data-magnet="' + escapeHtml(directMagnet) + '" id="' + iid + '">' +
         '<div class="d-flex justify-content-between align-items-start">' +
@@ -619,7 +623,7 @@ function renderSearchResultItem(key, r) {
                 '<h6 class="mb-1"><span class="badge bg-' + badgeColor + ' me-1">' + fmt + '</span>' + title + sizeBadge + '</h6>' +
                 '<small class="text-muted"><span class="badge bg-' + sourceBadge + ' me-1">来源：' + sourceLabel + '</span>' + metaParts.join(' · ') + '</small>' +
             '</div>' +
-            '<div class="d-flex gap-1 flex-shrink-0">' + magnetBtn + saveBtn + '</div>' +
+            '<div class="d-flex gap-1 flex-shrink-0">' + magnetBtn + saveBtn + link115Btn + '</div>' +
         '</div>' +
         '<div class="mt-2" id="' + iid + '-detail"></div>' +
     '</div>';

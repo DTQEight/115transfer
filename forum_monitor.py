@@ -85,6 +85,11 @@ _THREAD_TITLE_RE = re.compile(
 _THREAD_TITLE_STD_RE = re.compile(
     r'href="forum\.php\?mod=viewthread&(?:amp;)?tid=(\d+)[^"]*"[^>]*class="s xst"[^>]*>([^<]+)</a>'
 )
+# 现行模板：标题链接为 forum.php?mod=viewthread&tid=N，标题取 <a> 的 title 属性
+# <a href="forum.php?mod=viewthread&amp;tid=367490" title="电影标题..."  style="...">
+_THREAD_TITLE_TID_RE = re.compile(
+    r'<a\s+[^>]*?href="forum\.php\?mod=viewthread&(?:amp;)?tid=(\d+)"[^>]*?\btitle="([^"]+)"'
+)
 # 帖子作者：<a class="user-name">作者名</a> 或 <cite><a>作者名</a></cite>
 _THREAD_AUTHOR_RE = re.compile(r'<a[^>]*class="user-name"[^>]*>([^<]+)</a>')
 # 帖子日期：<abbr class="timeago"><span title="2026-7-23 00:17">...</span></abbr> 或 <em>日期</em>
@@ -479,8 +484,10 @@ def parse_forum_page(html: str, fid: str, forum_name: str) -> Tuple[List[Dict[st
     threads: List[Dict[str, str]] = []
     seen: set = set()
 
-    # 先尝试自定义模板（伪静态 {tid}_11.html），再尝试标准模板
-    matches = list(_THREAD_TITLE_RE.finditer(html))
+    # 先尝试现行模板（viewthread&tid + title 属性），再回退旧自定义模板（{tid}_11.html），
+    # 最后回退标准 Discuz（class="s xst"）
+    matches = (list(_THREAD_TITLE_TID_RE.finditer(html))
+               or list(_THREAD_TITLE_RE.finditer(html)))
     if not matches:
         # 兼容标准 Discuz：class="s xst" 格式
         for m in _THREAD_TITLE_STD_RE.finditer(html):

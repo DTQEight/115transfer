@@ -975,18 +975,18 @@
                             <label class="form-check-label" for="magnetSrcLocal"><i class="bi bi-hdd-network me-1"></i>本地数据库</label>
                         </div>
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" value="bt0" id="magnetSrcBt0" checked>
+                            <input class="form-check-input" type="checkbox" value="bt0" id="magnetSrcBt0">
                             <label class="form-check-label" for="magnetSrcBt0"><i class="bi bi-database me-1"></i>2bt0 资源库</label>
                         </div>
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" value="remote" id="magnetSrcRemote" checked>
+                            <input class="form-check-input" type="checkbox" value="remote" id="magnetSrcRemote">
                             <label class="form-check-label" for="magnetSrcRemote"><i class="bi bi-globe2 me-1"></i>论坛实时</label>
                         </div>
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" value="grab4k" id="magnetSrcGrab4k" checked>
+                            <input class="form-check-input" type="checkbox" value="grab4k" id="magnetSrcGrab4k">
                             <label class="form-check-label" for="magnetSrcGrab4k"><i class="bi bi-collection-play me-1"></i>Grab4K 资源库</label>
                         </div>
-                        <span class="form-text align-self-center">勾选要搜索的来源，可多选；未勾选的不查询</span>
+                        <span class="form-text align-self-center">默认只查本地数据库；本地没有结果时再勾选其他来源</span>
                     </div>
                     <div id="magnetSearchResults">
                         <p class="text-muted text-center">输入关键词搜索</p>
@@ -1978,7 +1978,12 @@
                                ((result.remote && result.remote.total_count) || 0) +
                                ((result.grab4k && result.grab4k.total_count) || 0);
                 if (totalAll === 0) {
-                    el.innerHTML = '<p class="text-muted text-center">未找到结果（已搜索勾选的来源）</p>';
+                    if (sources.length === 1 && sources[0] === 'local') {
+                        el.innerHTML = '<p class="text-muted text-center">本地数据库没有找到结果。' +
+                            '如需扩大范围，请勾选上方其他来源（2bt0 / 论坛实时 / Grab4K）后再搜索。</p>';
+                    } else {
+                        el.innerHTML = '<p class="text-muted text-center">未找到结果（已搜索勾选的来源）</p>';
+                    }
                     return;
                 }
                 var cost = ((Date.now() - t0) / 1000).toFixed(2);

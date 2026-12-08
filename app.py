@@ -4083,6 +4083,7 @@ def douban_auto_sync_config():
                 'config': {
                     'auto_sync_enabled': config.get('auto_sync_enabled', False),
                     'auto_sync_cron': config.get('auto_sync_cron', '0 3 * * *'),
+                    'cache_full_refresh_days': config.get('cache_full_refresh_days', 7),
                     'last_sync_time': config.get('last_sync_time', ''),
                     'last_sync_result': config.get('last_sync_result', ''),
                     'running': _auto_sync_status['running'],
@@ -4104,10 +4105,23 @@ def douban_auto_sync_config():
             if trigger is None:
                 return jsonify({'success': False, 'message': 'cron表达式格式错误（应为5段：分 时 日 月 周）'})
 
-        douban.update_config(lambda cfg: cfg.update({
-            'auto_sync_enabled': enabled,
-            'auto_sync_cron': cron_expr,
-        }))
+        _days_raw = (request.form.get('cache_full_refresh_days', '') or '').strip()
+        _days_val = None
+        if _days_raw:
+            try:
+                _days_val = float(_days_raw)
+            except ValueError:
+                return jsonify({'success': False, 'message': '缓存刷新周期需为数字'})
+            if not (0.5 <= _days_val <= 30):
+                return jsonify({'success': False, 'message': '缓存刷新周期需在 0.5~30 天之间'})
+
+        def _apply_cfg(cfg):
+            cfg['auto_sync_enabled'] = enabled
+            cfg['auto_sync_cron'] = cron_expr
+            if _days_val is not None:
+                cfg['cache_full_refresh_days'] = _days_val
+
+        douban.update_config(_apply_cfg)
 
         # 重新调度
         _reschedule_auto_sync()

@@ -59,6 +59,14 @@
                         <code>0 3 * * 1</code> = 每周一3:00
                     </div>
                 </div>
+                <div class="mb-3">
+                    <label class="form-label">缓存全量刷新周期（天）</label>
+                    <div class="input-group">
+                        <input type="number" id="cacheRefreshDays" class="form-control" min="0.5" max="30" step="0.5" value="7">
+                        <button onclick="saveAutoSyncConfig()" class="btn btn-primary">保存</button>
+                    </div>
+                    <div class="form-text">增量同步只能发现新增/顺序变化；该周期到期后强制全量重拉，用于感知豆瓣删除。设为 1 即每天全量一次（约3分钟），设为 7 则每周校准一次。</div>
+                </div>
                 <div class="d-flex gap-2 mb-3">
                     <button onclick="triggerAutoSyncNow()" class="btn btn-outline-primary btn-sm" id="syncNowBtn">
                         <i class="bi bi-play-circle me-1"></i>立即同步一次
@@ -154,6 +162,9 @@ async function loadAutoSyncConfig() {
             if (result.config.auto_sync_cron) {
                 document.getElementById('autoSyncCron').value = result.config.auto_sync_cron;
             }
+            if (result.config.cache_full_refresh_days != null) {
+                document.getElementById('cacheRefreshDays').value = result.config.cache_full_refresh_days;
+            }
         }
     } catch (e) {
         console.error('加载自动同步配置失败:', e);
@@ -163,11 +174,13 @@ async function loadAutoSyncConfig() {
 async function saveAutoSyncConfig() {
     var enabled = document.getElementById('autoSyncSwitch').checked;
     var cron = document.getElementById('autoSyncCron').value.trim();
+    var days = (document.getElementById('cacheRefreshDays').value || '').trim();
     try {
         var resp = await apiFetch('/douban/auto_sync_config', {
             method: 'POST',
             headers: {'Content-Type': 'application/x-www-form-urlencoded'},
             body: 'enabled=' + enabled + '&cron=' + encodeURIComponent(cron)
+                  + '&cache_full_refresh_days=' + encodeURIComponent(days)
         });
         var result = await resp.json();
         showToast(result.message || (result.success ? '保存成功' : '保存失败'), result.success ? 'success' : 'danger');

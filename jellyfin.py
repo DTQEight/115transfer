@@ -256,7 +256,7 @@ def get_library_seasons(base_url, api_key, library_ids=None):
             for it in (resp.json() or {}).get('Items', []):
                 sid = it.get('ParentId') or ''
                 idx = it.get('IndexNumber')
-                if sid and isinstance(idx, int) and idx > 0:
+                if sid and isinstance(idx, int) and idx >= 0:
                     season_map.setdefault(sid, set()).add(idx)
         except requests.Timeout:
             return season_map, '请求Jellyfin季信息超时'

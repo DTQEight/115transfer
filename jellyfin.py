@@ -485,17 +485,39 @@ def build_in_library_set(movies, jellyfin_items, series_seasons=None):
                 continue
             entry = jf_seasons_by_base.setdefault(bt, [it.get('title', '') or bt, set()])
             entry[1].update(series_seasons.get(it.get('id') or '') or set())
+        # 剧集 TMDB ID → 基准标题，用于把别名映射（如「最终季 Part.1」）归到对应剧集
+        tmdb_to_base = {}
+        for it in jellyfin_items:
+            if (it.get('media_type') or '') != 'tv':
+                continue
+            _tm = str(it.get('tmdb_id') or '').strip()
+            _bt = _base_title(it.get('title', ''))
+            if _tm and _bt:
+                tmdb_to_base.setdefault(_tm, _bt)
         local_seasons_by_base = {}
         for m in movies:
-            s = _season_no(m.get('title', ''))
-            if s is None:
+            _t = m.get('title', '')
+            _a = _alias_lookup(_t)
+            if _a and _a.get('season') is not None:
+                _bt = tmdb_to_base.get(str(_a.get('tmdb') or '').strip(), '')
+                s = int(_a['season'])
+            else:
+                _bt = _base_title(_t)
+                s = _season_no(_t)
+            if not _bt:
                 continue
-            local_seasons_by_base.setdefault(_base_title(m.get('title', '')), set()).add(s)
+            if s is None:
+                # 无季号的整部条目：视为已覆盖该剧全部季
+                local_seasons_by_base.setdefault(_bt, set()).add(-1)
+                continue
+            local_seasons_by_base.setdefault(_bt, set()).add(s)
         missing_seasons = []
         for bt, (disp, jf_seasons) in jf_seasons_by_base.items():
             local_seasons = local_seasons_by_base.get(bt)
             if local_seasons is None:
                 continue  # 本地完全没有这部剧，交由「未匹配」诊断提示
+            if -1 in local_seasons:
+                continue  # 整部条目已覆盖全部季
             lack = sorted(jf_seasons - local_seasons)
             if lack:
                 missing_seasons.append((disp, lack))

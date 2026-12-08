@@ -534,7 +534,23 @@ _CACHE_FILE = os.path.join(
 _cache_lock = threading.Lock()
 # 缓存最长有效期：超过后强制全量刷新一次，纠正增量策略无法感知的偏差
 # （如用户在豆瓣移除标记后又新增了同样数量、改标时间导致顺序漂移等）
-_CACHE_FULL_REFRESH_DAYS = 7
+_DEFAULT_FULL_REFRESH_DAYS = 7
+
+
+def _cache_full_refresh_days() -> float:
+    """缓存全量刷新周期（天），可由 douban_config.json 的 cache_full_refresh_days 覆盖
+
+    增量同步只能发现「新增/顺序变化」；用户在豆瓣移除标记属于「变少」，
+    虽然有 total < len(cached) 的总数兜底，但豆瓣计数存在延迟。
+    把周期调小（如 1 天）可让缓存更快自愈，代价是每天多一次全量拉取。
+    """
+    try:
+        raw = load_config().get('cache_full_refresh_days')
+        if raw is not None:
+            return max(0.5, float(raw))
+    except Exception:
+        pass
+    return _DEFAULT_FULL_REFRESH_DAYS
 # 缓存结构版本：增量策略/缓存格式变更时递增，旧版本缓存自动失效并全量刷新。
 # v2: 修复拉取中断时把残缺列表写入缓存的bug（曾导致208部缓存覆盖1242部真实列表）
 # v3: v2仍可能包含截断数据——豆瓣第14页不满15部时提前break绕过了旧版完整性
@@ -734,8 +750,9 @@ def fetch_all_watched_movies_cached(user_id, max_pages=200, page_delay=2.0):
         return _full_fetch_with_cache(user_id, max_pages, page_delay)
 
     cache_age = time.time() - (cache.get('fetched_at') or 0)
-    if cache_age > _CACHE_FULL_REFRESH_DAYS * 86400:
-        log.info('[豆瓣] 缓存已超过%d天，执行全量刷新校准' % _CACHE_FULL_REFRESH_DAYS)
+    _refresh_days = _cache_full_refresh_days()
+    if cache_age > _refresh_days * 86400:
+        log.info('[豆瓣] 缓存已超过%s天，执行全量刷新校准' % _refresh_days)
         return _full_fetch_with_cache(user_id, max_pages, page_delay)
 
     cached_urls = {m.get('url') for m in cached_movies if m.get('url')}

@@ -3,6 +3,7 @@ from flask_cors import CORS
 import pandas as pd
 import os
 import json
+import re
 import secrets
 import shutil
 import glob as glob_mod
@@ -194,6 +195,7 @@ CORS(app, origins=origins, supports_credentials=True)
 DATA_DIR: str = os.environ.get('DATA_DIR', os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(DATA_DIR, exist_ok=True)
 EXCEL_FILE: str = os.path.join(DATA_DIR, 'movies_data.xlsx')
+IGNORE_FILE: str = os.path.join(DATA_DIR, 'movies_ignore.json')
 # 豆瓣想看独立的 Excel 数据文件（与主页数据完全隔离）
 WISHLIST_EXCEL_FILE: str = os.path.join(DATA_DIR, 'wishlist_data.xlsx')
 BACKUP_DIR: str = os.path.join(DATA_DIR, 'backups')
@@ -1036,6 +1038,55 @@ def add_movie():
         logger.error(f'[手动添加] 失败 {name}: {e}')
         return jsonify({'success': False, 'message': f'添加失败: {e}'})
 
+_ignore_cache: Dict[str, Any] = {'mtime': None, 'ids': set()}
+
+
+def _subject_id(url: str) -> str:
+    """从豆瓣链接中提取 subject id"""
+    m = re.search(r'/subject/(\d+)', url or '')
+    return m.group(1) if m else ''
+
+
+def load_ignore_subjects() -> set:
+    """读取忽略清单（豆瓣 subject id 集合），文件 mtime 变化时自动重载"""
+    try:
+        stat = os.stat(IGNORE_FILE)
+    except FileNotFoundError:
+        _ignore_cache['mtime'] = None
+        _ignore_cache['ids'] = set()
+        return set()
+    if _ignore_cache['mtime'] != stat.st_mtime:
+        try:
+            with open(IGNORE_FILE, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            _ignore_cache['ids'] = {str(x).strip() for x in raw if str(x).strip()}
+            _ignore_cache['mtime'] = stat.st_mtime
+        except Exception as e:
+            logger.warning(f'[忽略清单] 读取失败: {e}')
+    return _ignore_cache['ids']
+
+
+def add_ignore_subject(subject_id: str, name: str = '') -> None:
+    """把豆瓣 subject 加入忽略清单，自动同步不再将其加回列表"""
+    if not subject_id:
+        return
+    try:
+        try:
+            with open(IGNORE_FILE, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            raw = []
+        raw_ids = [str(x) for x in raw]
+        if subject_id not in raw_ids:
+            raw_ids.append(subject_id)
+            with open(IGNORE_FILE, 'w', encoding='utf-8') as f:
+                json.dump(raw_ids, f, ensure_ascii=False, indent=2)
+        _ignore_cache['mtime'] = None
+        logger.info(f'[忽略清单] 已加入「{name}」({subject_id})，豆瓣同步不再加回')
+    except Exception as e:
+        logger.warning(f'[忽略清单] 写入失败: {e}')
+
+
 @app.route('/delete/<int:movie_id>', methods=['POST'])
 def delete_movie(movie_id):
     page = request.args.get('page', type=int)
@@ -1054,12 +1105,22 @@ def delete_movie(movie_id):
 
             if not mask.any():
                 return jsonify({'success': False, 'message': '电影记录不存在'})
+
+            _ignored = []
+            if '豆瓣链接' in df.columns:
+                for _, _row in df[mask].iterrows():
+                    if str(_row.get('来源') or '') == '豆瓣':
+                        _sid = _subject_id(str(_row.get('豆瓣链接') or ''))
+                        if _sid:
+                            _ignored.append((_sid, str(_row.get('电影名') or '')))
             
             df = df[~mask]
             for pg in df['页码'].unique():
                 m = df['页码'] == pg
                 df.loc[m, '序号'] = range(1, m.sum() + 1)
             save_movies(df)
+            for _sid, _nm in _ignored:
+                add_ignore_subject(_sid, _nm)
         
         return jsonify({'success': True, 'message': '删除成功'})
     except Exception as e:
@@ -3746,6 +3807,7 @@ def _do_douban_auto_sync():
             # - 唯一键为豆瓣subject URL：同名电影（翻拍/重映/同名不同片）独立入库互不覆盖
             with data_lock:
                 df = load_movies()
+                ignore_ids = load_ignore_subjects()
                 added = 0
                 skipped = 0
                 url_matched = 0
@@ -3785,6 +3847,7 @@ def _do_douban_auto_sync():
 
                 new_rows: List[Dict[str, Any]] = []
                 seen_urls: set = set()
+                out_idx = 0
 
                 # 严格按豆瓣顺序重建：同名独立入库（每条豆瓣标记一个条目）
                 for i, m in enumerate(movies):
@@ -3792,10 +3855,13 @@ def _do_douban_auto_sync():
                     name = m.get('title', '').strip()
                     if not url or url in seen_urls:
                         continue
+                    if _subject_id(url) in ignore_ids:
+                        continue
                     seen_urls.add(url)
 
-                    page = (i // per_page) + 1
-                    seq = (i % per_page) + 1  # 页内序号从1开始
+                    page = (out_idx // per_page) + 1
+                    seq = (out_idx % per_page) + 1  # 页内序号从1开始
+                    out_idx += 1
 
                     # 优先按URL匹配（新数据）；回退按名字匹配（旧数据迁移，一次性）
                     rec = existing_by_url.get(url)

@@ -91,6 +91,7 @@ PARTIAL_PAGE_RETRY = 6
 # 全量拉取时的缺口计数器：记录"页面报告总数 - 实际拉到条数"以及少渲染的页码。
 # 由 fetch_all_watched_movies_slow 填写，_full_fetch_with_cache 读取后写入缓存，
 # 用于判断缓存是否完整（缺口会被写进缓存并据此拒绝增量命中，避免缺口固化）。
+LAST_FETCH_WAS_FULL = False
 _LAST_FETCH_GAP = {'gap': 0, 'claimed': None, 'fetched': 0, 'short_pages': []}
 
 # 缓存缺口容忍阈值：默认 0 = 完全对齐，任何缺口都视为缓存不完整并强制全量重拉。
@@ -687,10 +688,13 @@ def _full_fetch_with_cache(user_id, max_pages, page_delay):
     只有零缺口（完全对齐）的结果才会写入缓存；带缺口的结果会被 fetch 层直接
     判为错误（err 非空），这里不会再写缓存，上层同步也会中止、保留原数据。
     """
+    global LAST_FETCH_WAS_FULL
+    LAST_FETCH_WAS_FULL = False
     # 拉取前清零，避免上一轮/上一模块的残留影响本次判断
     _LAST_FETCH_GAP.update({'gap': 0, 'claimed': None, 'fetched': 0, 'short_pages': []})
     movies, err = fetch_all_watched_movies_slow(user_id, max_pages=max_pages, page_delay=page_delay)
     if not err and movies:
+        LAST_FETCH_WAS_FULL = True
         _save_movies_cache(
             user_id, movies,
             claimed=_LAST_FETCH_GAP.get('claimed'),

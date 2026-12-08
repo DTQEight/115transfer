@@ -1087,6 +1087,55 @@ def add_ignore_subject(subject_id: str, name: str = '') -> None:
         logger.warning(f'[忽略清单] 写入失败: {e}')
 
 
+def remove_ignore_subjects(subject_ids) -> List[str]:
+    """从忽略清单移除指定豆瓣条目（用户重新加入豆瓣时自动解除忽略）"""
+    ids = {str(x).strip() for x in (subject_ids or []) if str(x).strip()}
+    if not ids:
+        return []
+    try:
+        try:
+            with open(IGNORE_FILE, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            raw = []
+        raw_ids = [str(x).strip() for x in raw]
+        keep = [x for x in raw_ids if x not in ids]
+        removed = [x for x in raw_ids if x in ids]
+        if removed:
+            with open(IGNORE_FILE, 'w', encoding='utf-8') as f:
+                json.dump(keep, f, ensure_ascii=False, indent=2)
+            _ignore_cache['mtime'] = None
+        return removed
+    except Exception as e:
+        logger.warning(f'[忽略清单] 解除忽略失败: {e}')
+        return []
+
+
+def unignore_restored_subjects(movies) -> List[str]:
+    """豆瓣源中重新出现被忽略的条目时自动解除忽略
+
+    仅在全量拉取成功后调用：此时列表就是豆瓣真实数据，条目重新出现说明
+    用户主动加回；增量同步返回的缓存可能仍残留已删除条目，不能据此解除。
+    """
+    if not getattr(douban, 'LAST_FETCH_WAS_FULL', False):
+        return []
+    ignored = load_ignore_subjects()
+    if not ignored:
+        return []
+    present = set()
+    for m in movies or []:
+        sid = _subject_id((m.get('url') or '').strip())
+        if sid:
+            present.add(sid)
+    restored = ignored & present
+    if not restored:
+        return []
+    removed = remove_ignore_subjects(restored)
+    for sid in removed:
+        logger.info(f'[忽略清单] 豆瓣已重新加入 {sid}，自动解除忽略')
+    return removed
+
+
 @app.route('/delete/<int:movie_id>', methods=['POST'])
 def delete_movie(movie_id):
     page = request.args.get('page', type=int)
@@ -3799,6 +3848,9 @@ def _do_douban_auto_sync():
                 _auto_sync_status['last_time'] = get_beijing_time().strftime('%Y-%m-%d %H:%M:%S')
                 return
 
+
+            # 用户重新在豆瓣加入此前删除/忽略的条目时，自动解除忽略
+            unignore_restored_subjects(movies)
 
             # 顺序对齐策略：每次同步都按豆瓣顺序重建列表，保证系统顺序与豆瓣完全一致。
             # - 豆瓣中的电影严格按豆瓣顺序排列（页码 = i//15+1，序号 = i%15+1）

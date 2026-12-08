@@ -25,6 +25,42 @@ _config_lock = threading.Lock()
 
 logger = logging.getLogger('jellyfin')
 
+# ==== 本地别名映射（解决豆瓣/115 与 Jellyfin 剧集粒度不一致，如分季独立条目）====
+ALIAS_FILE = os.path.join(
+    os.environ.get('DATA_DIR', os.path.dirname(os.path.abspath(__file__))),
+    'jellyfin_alias.json'
+)
+_alias_cache = {'mtime': None, 'map': {}}
+
+
+def _alias_key(t):
+    return re.sub(r'[\s\u00b7:\uff1a\-\u2014_\uff5e\u3010\u3011\u300a\u300b()\uff08\uff09\[\]]+', '', t or '').lower()
+
+
+def _alias_lookup(title):
+    """按标题查本地别名配置（热加载，文件 mtime 变化即重读）
+
+    配置格式: {"本地标题": {"tmdb": "104609", "media_type": "tv", "season": 1}}
+    用于把豆瓣按季拆分的条目，映射到 Jellyfin 合并剧集的 TMDB ID / 季号上。
+    """
+    try:
+        st = os.stat(ALIAS_FILE)
+        if _alias_cache['mtime'] != st.st_mtime:
+            with open(ALIAS_FILE, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            _alias_cache['map'] = {_alias_key(k): v for k, v in raw.items()
+                                   if not str(k).startswith('_') and isinstance(v, dict)}
+            _alias_cache['mtime'] = st.st_mtime
+    except FileNotFoundError:
+        _alias_cache['map'] = {}
+        _alias_cache['mtime'] = None
+        return None
+    except Exception as e:
+        logger.warning('[Jellyfin] 别名配置读取失败: %s', e)
+        return None
+    return _alias_cache['map'].get(_alias_key(title))
+
+
 # Jellyfin 请求专用会话：国内NAS多为局域网部署，直连不走代理
 _SESSION = requests.Session()
 _SESSION.trust_env = False
@@ -389,6 +425,15 @@ def build_in_library_set(movies, jellyfin_items, series_seasons=None):
         m_key = m.get('key') or m.get('url', '')
         m_title = m.get('title', '') or ''
         season = _season_no(m_title)
+        _alias = _alias_lookup(m_title)
+        if _alias:
+            if _alias.get('tmdb'):
+                m_tmdb = str(_alias['tmdb'])
+                m_tmdb_type = _alias.get('media_type') or 'tv'
+                logger.info('[Jellyfin] 别名映射: "%s" -> TMDB=%s 季=%s',
+                            m_title, m_tmdb, _alias.get('season'))
+            if _alias.get('season') is not None:
+                season = int(_alias['season'])
         hit = False
         hit_src = ''
         candidates = []
@@ -466,6 +511,10 @@ def build_in_library_set(movies, jellyfin_items, series_seasons=None):
     # 导致只带一个 ID 的条目（例如只有 TMDB 的条目）永远不进名单。
     local_imdb_ids = {str(m.get('imdb_id') or '').strip() for m in movies if str(m.get('imdb_id') or '').strip()}
     local_tmdb_ids = {str(m.get('tmdb_id') or '').strip() for m in movies if str(m.get('tmdb_id') or '').strip()}
+    for _m in movies:
+        _a = _alias_lookup(_m.get('title', ''))
+        if _a and _a.get('tmdb'):
+            local_tmdb_ids.add(str(_a['tmdb']))
 
     def _jf_unmatched(it):
         imdb = str(it.get('imdb_id') or '').strip()

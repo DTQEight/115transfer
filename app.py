@@ -594,9 +594,23 @@ def _jellyfin_match_and_write() -> int:
     if df.empty:
         return 0
     def _row_key(r, url: str, pos: int) -> str:
-        """行唯一标识：豆瓣链接优先；手动条目无链接，用 页码+序号（跨两次读取稳定）"""
+        """行唯一标识：豆瓣链接优先；手动条目无链接，用 电影名+保存时间 作为稳定键
+
+        不能用「页码+序号」：同步重建后手动条目会被重新追加，页码/序号会变化，
+        两次读取之间若发生同步就会出现 key 失配、入库状态写错行。
+        """
         if url:
             return url
+        try:
+            name = str(r['电影名']) if pd.notna(r['电影名']) else ''
+        except (KeyError, TypeError):
+            name = ''
+        try:
+            save_time = str(r['保存时间']) if pd.notna(r['保存时间']) else ''
+        except (KeyError, TypeError):
+            save_time = ''
+        if name:
+            return f'__manual_{name}|{save_time}__'
         try:
             return f'__seq_{int(r["页码"])}_{int(r["序号"])}__'
         except (KeyError, ValueError, TypeError):
@@ -3849,9 +3863,6 @@ def _do_douban_auto_sync():
                 return
 
 
-            # 用户重新在豆瓣加入此前删除/忽略的条目时，自动解除忽略
-            unignore_restored_subjects(movies)
-
             # 顺序对齐策略：每次同步都按豆瓣顺序重建列表，保证系统顺序与豆瓣完全一致。
             # - 豆瓣中的电影严格按豆瓣顺序排列（页码 = i//15+1，序号 = i%15+1）
             # - 已存在电影的磁力链接和保存时间会被保留
@@ -3899,6 +3910,7 @@ def _do_douban_auto_sync():
 
                 new_rows: List[Dict[str, Any]] = []
                 seen_urls: set = set()
+                ignored_urls: set = set()
                 out_idx = 0
 
                 # 严格按豆瓣顺序重建：同名独立入库（每条豆瓣标记一个条目）
@@ -3908,6 +3920,7 @@ def _do_douban_auto_sync():
                     if not url or url in seen_urls:
                         continue
                     if _subject_id(url) in ignore_ids:
+                        ignored_urls.add(url)
                         continue
                     seen_urls.add(url)
 
@@ -3975,12 +3988,14 @@ def _do_douban_auto_sync():
 
                 # 豆瓣中不存在的本地电影 → 删除（不追加）
                 # 按实际匹配数分桶计算（之前用 skipped 总数扣减会出现 -1 这类错值）
-                removed = (len(existing_by_url) - url_matched) + (len(existing_by_name) - name_matched)
+                # 被忽略的条目是用户主动删除的，不计入删除数，避免虚高
+                ignored_in_existing = sum(1 for u in ignored_urls if u in existing_by_url)
+                removed = (len(existing_by_url) - url_matched - ignored_in_existing) + (len(existing_by_name) - name_matched)
                 if removed > 0:
                     kept_urls = seen_urls
                     kept_names = {r['电影名'] for r in new_rows}
                     removed_items = [
-                        f"{v['电影名']}" for k, v in existing_by_url.items() if k not in kept_urls
+                        f"{v['电影名']}" for k, v in existing_by_url.items() if k not in kept_urls and k not in ignored_urls
                     ] + [
                         f"{v['电影名']}(旧数据)" for k, v in existing_by_name.items() if k not in kept_names
                     ]
@@ -3999,13 +4014,15 @@ def _do_douban_auto_sync():
                         if not old_order.equals(new_order):
                             need_save = True
 
+                _write_blocked = False
                 if need_save:
                     # 第三道防线（最后关口）：真正落盘前再确认一次"净减少量"没超阈值。
                     # 前两道检查基于"豆瓣报告总数"，若豆瓣计数本身也缩水或中途
                     # Cookie 失效，仍可能走到这里；此处以本地实际条数兜底，
                     # 超阈值就不写盘，宁可本次不同步也不误删。
-                    _shrink = len(df) - len(new_df) if not df.empty else 0
+                    _shrink = max(0, len(df) - len(new_df) - ignored_in_existing) if not df.empty else 0
                     if _shrink > _max_shrink and len(df) > 0:
+                        _write_blocked = True
                         logger.error(
                             f'[豆瓣自动同步] 落盘前拦截: 本次重建将净减少{_shrink}部'
                             f'（{len(df)} → {len(new_df)}），超过阈值{_max_shrink}部，'
@@ -4016,6 +4033,10 @@ def _do_douban_auto_sync():
                         logger.info(f'[豆瓣自动同步] 数据库已重建，共{len(new_rows)}部（豆瓣{len(movies)}部，删除{removed}部）')
                 else:
                     logger.info('[豆瓣自动同步] 顺序已一致，无需更新')
+
+            # 解除忽略放在落盘之后：写盘被拦截时保持忽略清单与表格一致
+            if not _write_blocked:
+                unignore_restored_subjects(movies)
 
             # 回填缺失的 IMDB_ID（抓豆瓣详情页）——IMDB_ID 回填归属豆瓣同步
             # 首次全量较慢（每部0.8s），之后仅新增电影需回填；'N/A' 占位的不重抓

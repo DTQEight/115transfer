@@ -733,6 +733,10 @@ def fetch_all_watched_movies_cached(user_id, max_pages=200, page_delay=2.0):
     Returns:
         (all_movies, error_msg)
     """
+    # 本次调用的全量标记先重置：缓存命中/增量路径不能沿用上一次全量留下的 True，
+    # 否则 app 侧会用旧缓存误判「豆瓣重新加入」而解除忽略
+    global LAST_FETCH_WAS_FULL
+    LAST_FETCH_WAS_FULL = False
     log = logging.getLogger('douban')
     cache = _load_movies_cache()
     cached_movies = cache.get('movies') or []

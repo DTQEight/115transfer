@@ -941,6 +941,19 @@
                         </div>
                         <div class="form-text">不选则比对全部媒体库；电影列表中的 ✓ 表示已入库</div>
                     </div>
+                    <div class="mb-3">
+                        <label class="form-label">Webhook Token（可选，用于自动刷新）</label>
+                        <div class="input-group">
+                            <input type="text" id="jellyfinWebhookToken" class="form-control" placeholder="自定义一段随机字符串">
+                            <button type="button" class="btn btn-outline-secondary" onclick="genJellyfinWebhookToken()">生成</button>
+                        </div>
+                        <div class="form-text">
+                            在 Jellyfin 安装 Webhook 插件，URL 填
+                            <code id="jellyfinWebhookUrl">保存后显示</code><code>?token=你的Token</code>，
+                            事件勾选 Item Added；收到新入库事件后会自动刷新「已入库」状态。
+                            若插件支持自定义请求头，也可用 <code>X-Webhook-Token</code>。
+                        </div>
+                    </div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline-secondary" onclick="refreshJellyfinStatus()">
@@ -975,18 +988,18 @@
                             <label class="form-check-label" for="magnetSrcLocal"><i class="bi bi-hdd-network me-1"></i>本地数据库</label>
                         </div>
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" value="bt0" id="magnetSrcBt0">
+                            <input class="form-check-input" type="checkbox" value="bt0" id="magnetSrcBt0" checked>
                             <label class="form-check-label" for="magnetSrcBt0"><i class="bi bi-database me-1"></i>2bt0 资源库</label>
                         </div>
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" value="remote" id="magnetSrcRemote">
+                            <input class="form-check-input" type="checkbox" value="remote" id="magnetSrcRemote" checked>
                             <label class="form-check-label" for="magnetSrcRemote"><i class="bi bi-globe2 me-1"></i>论坛实时</label>
                         </div>
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" value="grab4k" id="magnetSrcGrab4k">
+                            <input class="form-check-input" type="checkbox" value="grab4k" id="magnetSrcGrab4k" checked>
                             <label class="form-check-label" for="magnetSrcGrab4k"><i class="bi bi-collection-play me-1"></i>Grab4K 资源库</label>
                         </div>
-                        <span class="form-text align-self-center">默认只查本地数据库；本地没有结果时再勾选其他来源</span>
+                        <span class="form-text align-self-center">勾选要搜索的来源，可多选；未勾选的不查询</span>
                     </div>
                     <div id="magnetSearchResults">
                         <p class="text-muted text-center">输入关键词搜索</p>
@@ -1559,6 +1572,8 @@
                 const result = await resp.json();
                 document.getElementById('jellyfinBaseUrl').value = result.base_url || '';
                 document.getElementById('jellyfinApiKey').value = result.api_key_masked || '';
+                document.getElementById('jellyfinWebhookToken').value = result.webhook_token || '';
+                document.getElementById('jellyfinWebhookUrl').textContent = result.webhook_url || '';
                 _jellyfinSelectedIds = result.library_ids || [];
                 document.getElementById('jellyfinStatus').innerHTML = result.configured ?
                     '<span class="text-success"><i class="bi bi-check-circle me-1"></i>已配置</span>' :
@@ -1617,6 +1632,13 @@
             }
         }
 
+        function genJellyfinWebhookToken() {
+            const buf = new Uint8Array(16);
+            crypto.getRandomValues(buf);
+            document.getElementById('jellyfinWebhookToken').value =
+                Array.from(buf, b => b.toString(16).padStart(2, '0')).join('');
+        }
+
         async function saveJellyfinConfig() {
             const baseUrl = document.getElementById('jellyfinBaseUrl').value.trim().replace(/\/+$/, '');
             const apiKey = document.getElementById('jellyfinApiKey').value.trim();
@@ -1629,10 +1651,11 @@
             try {
                 // key 为掩码(未改)时发 '****' 哨兵，后端保留原值；否则发新 key
                 const submitKey = apiKey.startsWith('****') ? '****' : apiKey;
+                const webhookToken = document.getElementById('jellyfinWebhookToken').value.trim();
                 const resp = await apiFetch('/jellyfin/config', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `base_url=${encodeURIComponent(baseUrl)}&api_key=${encodeURIComponent(submitKey)}&library_ids=${encodeURIComponent(libIds.join(','))}`
+                    body: `base_url=${encodeURIComponent(baseUrl)}&api_key=${encodeURIComponent(submitKey)}&library_ids=${encodeURIComponent(libIds.join(','))}&webhook_token=${encodeURIComponent(webhookToken)}`
                 });
                 const result = await resp.json();
                 showToast(result.message, result.success ? 'success' : 'danger');
@@ -1978,12 +2001,7 @@
                                ((result.remote && result.remote.total_count) || 0) +
                                ((result.grab4k && result.grab4k.total_count) || 0);
                 if (totalAll === 0) {
-                    if (sources.length === 1 && sources[0] === 'local') {
-                        el.innerHTML = '<p class="text-muted text-center">本地数据库没有找到结果。' +
-                            '如需扩大范围，请勾选上方其他来源（2bt0 / 论坛实时 / Grab4K）后再搜索。</p>';
-                    } else {
-                        el.innerHTML = '<p class="text-muted text-center">未找到结果（已搜索勾选的来源）</p>';
-                    }
+                    el.innerHTML = '<p class="text-muted text-center">未找到结果（已搜索勾选的来源）</p>';
                     return;
                 }
                 var cost = ((Date.now() - t0) / 1000).toFixed(2);

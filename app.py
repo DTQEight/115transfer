@@ -5,6 +5,7 @@ import os
 import json
 import re
 import secrets
+import hmac
 import shutil
 import glob as glob_mod
 from datetime import datetime, timedelta
@@ -223,12 +224,14 @@ PUBLIC_PATHS: List[str] = [
     '/static/',
     '/wechat/callback',  # 企业微信回调
     '/wechat/proxy',     # 代理转发
+    '/jellyfin/webhook', # Jellyfin Webhook 回调（用 token 鉴权）
 ]
 
 # 不需要 CSRF 验证的接口（如企业微信回调）
 CSRF_EXEMPT_PATHS: List[str] = [
     '/wechat/callback',
     '/wechat/proxy',
+    '/jellyfin/webhook',
     '/health',
 ]
 
@@ -486,6 +489,8 @@ def jellyfin_get_config() -> Response:
         'has_api_key': bool(decrypted_key),
         'library_ids': config.get('library_ids', []),
         'configured': bool(config.get('base_url') and decrypted_key),
+        'webhook_token': config.get('webhook_token', ''),
+        'webhook_url': request.host_url.rstrip('/') + '/jellyfin/webhook',
     })
 
 
@@ -494,6 +499,7 @@ def jellyfin_set_config() -> Response:
     base_url = request.form.get('base_url', '').strip().rstrip('/')
     api_key = request.form.get('api_key', '').strip()
     library_ids = [x.strip() for x in request.form.get('library_ids', '').split(',') if x.strip()]
+    webhook_token = request.form.get('webhook_token', '').strip()
 
     if not base_url or not api_key:
         return jsonify({'success': False, 'message': '地址和API Key不能为空'})
@@ -517,6 +523,8 @@ def jellyfin_set_config() -> Response:
         if not key_unchanged:  # 掩码回传时不覆盖
             cfg['api_key'] = encrypt(api_key)
         cfg['library_ids'] = library_ids
+        if webhook_token:
+            cfg['webhook_token'] = webhook_token
     jellyfin.update_config(_update)
     # 保存成功后立即后台刷新入库状态
     import threading as _threading
@@ -553,6 +561,71 @@ def jellyfin_refresh() -> Response:
 
 
 # ==================== Jellyfin 入库状态 ====================
+
+_WEBHOOK_DELAY_SECONDS = 30
+_webhook_state: Dict[str, Any] = {'pending': False}
+_webhook_lock: threading.Lock = threading.Lock()
+
+
+def _schedule_jellyfin_webhook_refresh(reason: str) -> bool:
+    """Jellyfin 新增事件后延迟刷新一次入库状态
+
+    延迟 30 秒等元数据/图片就绪；并发事件合并为一次刷新，避免一集一个请求。
+    """
+    with _webhook_lock:
+        if _webhook_state['pending']:
+            return False
+        _webhook_state['pending'] = True
+
+    def _worker():
+        try:
+            time.sleep(_WEBHOOK_DELAY_SECONDS)
+            logger.info(f'[Jellyfin] Webhook 触发入库刷新: {reason}')
+            _refresh_jellyfin_status()
+        except Exception as e:
+            logger.warning(f'[Jellyfin] Webhook 刷新失败: {e}')
+        finally:
+            with _webhook_lock:
+                _webhook_state['pending'] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
+
+
+@app.route('/jellyfin/webhook', methods=['POST'])
+def jellyfin_webhook() -> Response:
+    """Jellyfin Webhook 插件回调：媒体库新增时自动刷新"已入库"列
+
+    鉴权使用配置里的 webhook_token（请求头 X-Webhook-Token 或 ?token=），
+    不走登录会话，便于 Jellyfin 容器直接调用。
+    """
+    config = jellyfin.load_config()
+    expect = str(config.get('webhook_token') or '').strip()
+    if not expect:
+        return jsonify({'success': False, 'message': '未配置 webhook_token'}), 403
+    given = (request.headers.get('X-Webhook-Token') or request.args.get('token') or '').strip()
+    if not given or not hmac.compare_digest(given, expect):
+        return jsonify({'success': False, 'message': 'token 校验失败'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    ntype = str(payload.get('NotificationType') or payload.get('notification_type') or '').strip()
+    if ntype and ntype not in ('ItemAdded', 'ItemUpdated'):
+        return jsonify({'success': True, 'scheduled': False, 'message': f'忽略事件: {ntype}'})
+
+    # 多实例同 token 时只处理本实例事件
+    base_url = str(config.get('base_url') or '').rstrip('/')
+    server_url = str(payload.get('ServerUrl') or '').rstrip('/')
+    if base_url and server_url and server_url != base_url:
+        return jsonify({'success': True, 'scheduled': False, 'message': '非本实例事件'})
+
+    name = str(payload.get('Name') or payload.get('ItemId') or '').strip()
+    scheduled = _schedule_jellyfin_webhook_refresh(f'{ntype or "ItemAdded"} {name}'.strip())
+    return jsonify({
+        'success': True,
+        'scheduled': scheduled,
+        'message': '已安排刷新' if scheduled else '已有刷新在排队',
+    })
+
 
 _jellyfin_refresh_lock: threading.Lock = threading.Lock()
 

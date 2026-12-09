@@ -707,16 +707,34 @@ def _jellyfin_match_and_write() -> int:
         })
     in_lib = jellyfin.refresh_in_library_status(movies)
     count = 0
+    added, removed = [], []
     with data_lock:
         df = load_movies()
         for pos, (idx, row) in enumerate(df.iterrows()):
             url = str(row['豆瓣链接']) if pd.notna(row['豆瓣链接']) else ''
             key = _row_key(row, url, pos)
             val = '是' if key in in_lib else '否'
+            old_val = '是' if ('已入库' in row.index and pd.notna(row['已入库'])
+                              and str(row['已入库']).strip() == '是') else '否'
             if val == '是':
                 count += 1
+            if old_val != val:
+                title = str(row['电影名']) if pd.notna(row['电影名']) else ''
+                tmdb = str(row['TMDB_ID']).strip() if ('TMDB_ID' in row.index and pd.notna(row['TMDB_ID'])) else ''
+                imdb = str(row['IMDB_ID']).strip() if ('IMDB_ID' in row.index and pd.notna(row['IMDB_ID'])) else ''
+                tag = f'{title} (TMDB {tmdb or "无"} / IMDb {imdb or "无"})'
+                (added if val == '是' else removed).append(tag)
             df.at[idx, '已入库'] = val
         save_movies(df)
+
+    def _fmt(items) -> str:
+        head = '、'.join(items[:50])
+        return head + (f' 等{len(items)}部' if len(items) > 50 else '')
+
+    if added:
+        logger.info(f'[Jellyfin] 本次新增入库({len(added)}): {_fmt(added)}')
+    if removed:
+        logger.info(f'[Jellyfin] 本次取消入库({len(removed)}): {_fmt(removed)}')
     logger.info(f'[Jellyfin] 入库状态刷新完成: {count}/{len(df)}部已入库')
     return count
 

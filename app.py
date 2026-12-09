@@ -3593,20 +3593,29 @@ def douban_fetch():
         if err:
             return jsonify({'success': False, 'message': err})
 
-        # 获取已有电影名（用于对比）
+        # 豆瓣链接优先判重（与 /douban/sync 一致）：同名不同条目（翻拍/重映/同名不同片）
+        # 按 subject URL 视为独立条目；仅无豆瓣链接的旧数据/手动条目才回退按电影名
         try:
             with data_lock:
                 df = load_movies()
+            existing_urls = set()
             existing_names = set()
             if not df.empty:
-                for name in df['电影名'].dropna():
-                    existing_names.add(str(name).strip())
+                has_url_col = '豆瓣链接' in df.columns
+                for _, row in df.iterrows():
+                    name = str(row['电影名']).strip() if pd.notna(row['电影名']) else ''
+                    url = str(row['豆瓣链接']).strip() if has_url_col and pd.notna(row['豆瓣链接']) else ''
+                    if url:
+                        existing_urls.add(url.rstrip('/'))
+                    elif name:
+                        existing_names.add(name)
         except Exception:
-            existing_names = set()
+            existing_urls, existing_names = set(), set()
 
-        # 标记哪些是新的
+        # 标记哪些是新的（豆瓣链接优先；无链接条目才按电影名）
         for m in movies:
-            m['exists'] = m['title'] in existing_names
+            url = (m.get('url') or '').strip()
+            m['exists'] = (url.rstrip('/') in existing_urls) if url else (m['title'] in existing_names)
 
         import math
         total_pages = math.ceil(total / per_page) if total > 0 else 0

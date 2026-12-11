@@ -2130,7 +2130,7 @@ def wechat_menu():
 
 # ==================== 115网盘整理路由 ====================
 
-from media.scanner import scan_115_directory, get_directory_tree, strip_site_prefix
+from media.scanner import scan_115_directory, get_directory_tree, strip_site_prefix, scan_junk_files, JUNK_MAX_BYTES
 from media.tmdb import identify_media, identify_batch, get_tmdb_api_key, set_tmdb_api_key
 from media.tmdb import _load_config as _tmdb_load_config
 from media.classifier import classify, get_all_categories
@@ -2434,6 +2434,43 @@ def media_strip_prefix():
                         'renamed': len(changed), 'items': changed})
     except Exception as e:
         logger.error(f'[去前缀] 异常: {e}')
+        return jsonify({'success': False, 'message': f'操作失败: {str(e)}'}), 500
+
+
+@app.route('/media/junk_files', methods=['POST'])
+def media_junk_files():
+    """查找/删除疑似无效的小文件；apply=1 且带 items 时真正删除"""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        apply_now = str(data.get('apply', '')).lower() in ('1', 'true', 'yes')
+
+        if apply_now:
+            targets = []
+            for it in (data.get('items') or [])[:500]:
+                fid = str(it.get('fid') or '').strip()
+                if not fid:
+                    continue
+                pid = str(it.get('parent_id') or '0').strip() or '0'
+                targets.append((fid, pid))
+            if not targets:
+                return jsonify({'success': False, 'message': '没有要删除的文件'})
+
+            logger.info(f'[清理] 开始删除 {len(targets)} 个无效文件')
+            ok, msg = cloud115.delete_files(targets)
+            if not ok:
+                logger.warning(f'[清理] 删除失败: {msg}')
+                return jsonify({'success': False, 'message': msg, 'deleted': 0})
+            logger.info(f'[清理] 删除完成: {len(targets)} 个')
+            return jsonify({'success': True, 'message': f'已删除 {len(targets)} 个文件',
+                            'deleted': len(targets)})
+
+        cid = str(data.get('cid') or '0').strip() or '0'
+        logger.info(f'[清理] 扫描无效文件, cid={cid}')
+        files = scan_junk_files(cid)
+        return jsonify({'success': True, 'items': files, 'count': len(files),
+                        'max_bytes': JUNK_MAX_BYTES})
+    except Exception as e:
+        logger.error(f'[清理] 异常: {e}')
         return jsonify({'success': False, 'message': f'操作失败: {str(e)}'}), 500
 
 

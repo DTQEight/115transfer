@@ -70,6 +70,9 @@
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span><i class="bi bi-search me-2"></i>扫描115目录</span>
                 <div class="d-flex gap-2">
+                    <button class="btn btn-outline-danger btn-sm" onclick="scanJunkFiles()">
+                        <i class="bi bi-trash3 me-1"></i>清理无效文件
+                    </button>
                     <button class="btn btn-outline-secondary btn-sm" onclick="mediaNavigateToParent()">
                         <i class="bi bi-arrow-left me-1"></i>返回上级
                     </button>
@@ -219,6 +222,25 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
                 <button type="button" class="btn btn-warning" onclick="applyStripPrefix()">确认重命名</button>
+            </div>
+        </div>
+    </div>
+</div>
+<!-- 清理无效文件确认模态框 -->
+<div class="modal fade" id="junkFilesModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-trash3 me-2"></i>确认删除无效文件<span id="junkFilesCount" class="badge bg-secondary ms-2"></span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small mb-2">以下文件扩展名为 <code>.mp4 / .mkv / .doc / .docx / .png</code> 且体积小于 1MB，判定为无效文件，删除后进入 115 回收站；取消勾选可跳过：</p>
+                <div id="junkFilesList"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-danger" onclick="applyDeleteJunkFiles()">确认删除</button>
             </div>
         </div>
     </div>
@@ -457,6 +479,89 @@ async function applyStripPrefix() {
         }
     } catch (e) {
         showToast('重命名失败', 'danger');
+    } finally {
+        hideLoading();
+    }
+}
+
+var _junkFiles = [];
+
+function formatSize(bytes) {
+    if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(2) + ' MB';
+    if (bytes >= 1024) return (bytes / 1024).toFixed(0) + ' KB';
+    return bytes + ' B';
+}
+
+async function scanJunkFiles() {
+    const cid = mediaDirStack[mediaDirStack.length - 1].id;
+    showLoading();
+    try {
+        const resp = await apiFetch('/media/junk_files', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({cid: cid})
+        });
+        const result = await resp.json();
+        if (!result.success) {
+            showToast(result.message || '扫描失败', 'danger');
+            return;
+        }
+        if (!result.items || result.items.length === 0) {
+            showToast('未发现无效小文件', 'info');
+            return;
+        }
+        _junkFiles = result.items;
+        renderJunkFileList();
+        new bootstrap.Modal(document.getElementById('junkFilesModal')).show();
+    } catch (e) {
+        showToast('扫描失败', 'danger');
+    } finally {
+        hideLoading();
+    }
+}
+
+function renderJunkFileList() {
+    let html = '<div class="list-group">';
+    _junkFiles.forEach((it, i) => {
+        const folder = it.path ? escapeHtml(it.path) : '当前目录';
+        html += `<label class="list-group-item d-flex gap-2 align-items-start">
+            <input class="form-check-input mt-1 junk-file-check" type="checkbox" data-idx="${i}" checked>
+            <div class="small text-break">
+                <div><i class="bi bi-file-earmark me-1"></i>${escapeHtml(it.name)}</div>
+                <div class="text-muted"><i class="bi bi-folder2 me-1"></i>${folder} · ${formatSize(it.size)}</div>
+            </div>
+        </label>`;
+    });
+    html += '</div>';
+    document.getElementById('junkFilesList').innerHTML = html;
+    document.getElementById('junkFilesCount').textContent = `共 ${_junkFiles.length} 个`;
+}
+
+async function applyDeleteJunkFiles() {
+    const chosen = [];
+    document.querySelectorAll('.junk-file-check').forEach(cb => {
+        if (cb.checked) chosen.push(_junkFiles[parseInt(cb.dataset.idx, 10)]);
+    });
+    if (chosen.length === 0) {
+        showToast('没有勾选任何文件', 'danger');
+        return;
+    }
+    showLoading();
+    try {
+        const resp = await apiFetch('/media/junk_files', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({items: chosen, apply: 1})
+        });
+        const result = await resp.json();
+        if (result.success) {
+            bootstrap.Modal.getInstance(document.getElementById('junkFilesModal')).hide();
+            showToast(result.message || '删除完成', 'success');
+        } else {
+            showToast(result.message || '删除失败', 'danger');
+        }
+    } catch (e) {
+        showToast('删除失败', 'danger');
     } finally {
         hideLoading();
     }

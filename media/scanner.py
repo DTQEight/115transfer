@@ -101,6 +101,59 @@ def parse_media_name(filename):
     }
 
 
+# 疑似无效小文件的扩展名（广告/占位文件）与体积上限
+JUNK_EXTENSIONS = {'.mp4', '.mkv', '.doc', '.docx', '.png'}
+JUNK_MAX_BYTES = 1024 * 1024
+
+
+def _list_all_entries(cid):
+    """分页列出目录下的全部条目，避免单页 100 条截断"""
+    entries = []
+    offset = 0
+    for _ in range(50):  # 单目录最多 5000 条，防止接口忽略 offset 时死循环
+        ok, msg, page = cloud115.list_files(cid, offset=offset, limit=100, show_dir=1)
+        if not ok:
+            break
+        entries.extend(page)
+        if len(page) < 100:
+            break
+        offset += 100
+    return entries
+
+
+def scan_junk_files(cid, max_bytes=JUNK_MAX_BYTES, max_depth=6, _depth=0, _visited=None, _path=''):
+    """递归查找疑似无效的小文件
+
+    判定条件：扩展名在 JUNK_EXTENSIONS 中，且体积小于 max_bytes。
+    返回 [{fid, name, size, parent_id, path}]
+    """
+    if _depth >= max_depth:
+        return []
+    if _visited is None:
+        _visited = set()
+    if cid in _visited:
+        return []
+    _visited.add(cid)
+
+    junk = []
+    for item in _list_all_entries(cid):
+        if item['type'] == 'dir':
+            sub_path = f'{_path}/{item["name"]}' if _path else item['name']
+            junk.extend(scan_junk_files(item['cid'], max_bytes, max_depth,
+                                        _depth + 1, _visited, sub_path))
+        elif item['type'] == 'file':
+            ext = os.path.splitext(item['name'])[1].lower()
+            if ext in JUNK_EXTENSIONS and item.get('size', 0) < max_bytes:
+                junk.append({
+                    'fid': item['fid'],
+                    'name': item['name'],
+                    'size': item.get('size', 0),
+                    'parent_id': item.get('parent_id', cid),
+                    'path': _path,
+                })
+    return junk
+
+
 def scan_115_directory(cid, recursive=True):
     """扫描115目录，返回视频文件列表（带解析信息）"""
     if recursive:

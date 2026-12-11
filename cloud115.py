@@ -430,6 +430,41 @@ def rename_files(items):
         return False, f'重命名失败: {str(e)}'
 
 
+def delete_files(items):
+    """批量删除文件（移入115回收站）
+
+    Args:
+        items: [(fid, parent_cid), ...] 同一父目录的文件会合并为一次请求
+    Returns:
+        (success, message)
+    """
+    cookie = get_cookie_string()
+    if not cookie:
+        return False, '未配置115 Cookie'
+    if not items:
+        return False, '没有需要删除的文件'
+
+    groups = {}
+    for fid, pid in items:
+        groups.setdefault(str(pid or '0'), []).append(str(fid))
+
+    deleted = 0
+    try:
+        for pid, fids in groups.items():
+            url = 'https://webapi.115.com/rb/delete'
+            data = {'pid': pid}
+            for i, fid in enumerate(fids):
+                data[f'fid[{i}]'] = fid
+            resp = _request_with_retry('POST', url, max_retries=3, headers=_get_headers(), data=data, timeout=30)
+            result = resp.json()
+            if not (result.get('state') is True or result.get('errno') == 0):
+                return False, f'删除失败: {result.get("error") or "未知错误"}'
+            deleted += len(fids)
+        return True, f'已删除 {deleted} 个文件'
+    except Exception as e:
+        return False, f'删除失败: {str(e)}'
+
+
 def get_video_files_recursive(cid, max_depth=5, current_depth=0, folder_name='', _visited=None):
     """递归获取目录下所有视频文件
 

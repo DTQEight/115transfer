@@ -111,6 +111,9 @@
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span><i class="bi bi-collection-play me-2"></i>识别结果</span>
                 <div class="d-flex gap-2">
+                    <button class="btn btn-outline-warning btn-sm" onclick="stripPrefixPreview()">
+                        <i class="bi bi-eraser me-1"></i>去前缀
+                    </button>
                     <button class="btn btn-primary btn-sm" onclick="identifyAll()">
                         <i class="bi bi-magic me-1"></i>批量识别
                     </button>
@@ -196,6 +199,26 @@
                 <div id="manualSearchResults" style="max-height: 400px; overflow-y: auto;">
                     <p class="text-muted text-center">输入名称后点击搜索</p>
                 </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 去前缀确认模态框 -->
+<div class="modal fade" id="stripPrefixModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-eraser me-2"></i>确认去除站点前缀</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small mb-2">以下条目会直接在 115 网盘上重命名，取消勾选可跳过：</p>
+                <div id="stripPrefixList"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-warning" onclick="applyStripPrefix()">确认重命名</button>
             </div>
         </div>
     </div>
@@ -347,6 +370,96 @@ function renderScannedFiles() {
         identified: false,
     }));
     renderIdentifiedResults();
+}
+
+var _stripPrefixItems = [];
+
+async function stripPrefixPreview() {
+    if (scannedFiles.length === 0) {
+        showToast('请先扫描文件', 'danger');
+        return;
+    }
+    // 收集候选：文件夹（按 parent_id 去重）+ 视频文件
+    const items = [];
+    const dirSeen = {};
+    scannedFiles.forEach(f => {
+        if (f.folder_name && f.parent_id && String(f.parent_id) !== '0' && !dirSeen[f.parent_id]) {
+            dirSeen[f.parent_id] = true;
+            items.push({fid: f.parent_id, name: f.folder_name, kind: 'dir'});
+        }
+        items.push({fid: f.fid, name: f.name, kind: 'file'});
+    });
+    showLoading();
+    try {
+        const resp = await apiFetch('/media/strip_prefix', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({items: items})
+        });
+        const result = await resp.json();
+        if (!result.success) {
+            showToast(result.message || '检测失败', 'danger');
+            return;
+        }
+        if (!result.items || result.items.length === 0) {
+            showToast('没有检测到需要去除的站点前缀', 'info');
+            return;
+        }
+        _stripPrefixItems = result.items;
+        renderStripPrefixList();
+        new bootstrap.Modal(document.getElementById('stripPrefixModal')).show();
+    } catch (e) {
+        showToast('检测失败', 'danger');
+    } finally {
+        hideLoading();
+    }
+}
+
+function renderStripPrefixList() {
+    let html = '<div class="list-group">';
+    _stripPrefixItems.forEach((it, i) => {
+        const icon = it.kind === 'dir' ? 'bi-folder2' : 'bi-file-earmark-play';
+        html += `<label class="list-group-item d-flex gap-2 align-items-start">
+            <input class="form-check-input mt-1 strip-prefix-check" type="checkbox" data-idx="${i}" checked>
+            <div class="small text-break">
+                <div class="text-muted"><i class="bi ${icon} me-1"></i>${escapeHtml(it.name)}</div>
+                <div class="text-success"><i class="bi bi-arrow-return-right me-1"></i>${escapeHtml(it.new_name)}</div>
+            </div>
+        </label>`;
+    });
+    html += '</div>';
+    document.getElementById('stripPrefixList').innerHTML = html;
+}
+
+async function applyStripPrefix() {
+    const chosen = [];
+    document.querySelectorAll('.strip-prefix-check').forEach(cb => {
+        if (cb.checked) chosen.push(_stripPrefixItems[parseInt(cb.dataset.idx, 10)]);
+    });
+    if (chosen.length === 0) {
+        showToast('没有勾选任何条目', 'danger');
+        return;
+    }
+    showLoading();
+    try {
+        const resp = await apiFetch('/media/strip_prefix', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({items: chosen, apply: 1})
+        });
+        const result = await resp.json();
+        if (result.success) {
+            bootstrap.Modal.getInstance(document.getElementById('stripPrefixModal')).hide();
+            showToast(result.message || '重命名完成', 'success');
+            await scanCurrentDir();
+        } else {
+            showToast(result.message || '重命名失败', 'danger');
+        }
+    } catch (e) {
+        showToast('重命名失败', 'danger');
+    } finally {
+        hideLoading();
+    }
 }
 
 async function identifySingle(index) {

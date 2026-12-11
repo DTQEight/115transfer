@@ -6,6 +6,30 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import cloud115
 
 
+# 开头的方括号块（【...】 [ ... ] （...） 等）
+_SITE_BRACKET_RE = re.compile(r'^\s*[\[【(（]([^\]】)）]{0,80})[\]】)）]\s*')
+# 块内出现域名或站点关键词才认定为站点前缀，避免误伤 [国语配音+中文字幕] 这类标签
+_SITE_HINT_RE = re.compile(
+    r'https?://|www\.|[a-z0-9-]{2,}\.(?:com|net|org|cn|cc|tv|me|xyz|top|vip|info|club)\b'
+    r'|高清影视之家|不太灵|公益影视|影视之家', re.IGNORECASE)
+
+
+def strip_site_prefix(name, max_rounds=3):
+    """去掉文件名/文件夹名开头的站点前缀
+
+    只剥离开头、且方括号内必须含域名或站点关键词，最多剥 max_rounds 层。
+    例：【首发于高清影视之家 www.BBQDDQ.com】中国机长[...] → 中国机长[...]
+    """
+    if not name:
+        return name
+    for _ in range(max_rounds):
+        m = _SITE_BRACKET_RE.match(name)
+        if not m or not _SITE_HINT_RE.search(m.group(1)):
+            break
+        name = name[m.end():]
+    return name.strip()
+
+
 def parse_media_name(filename):
     """从文件名解析出媒体名称和年份"""
     name = filename

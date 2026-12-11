@@ -2130,7 +2130,7 @@ def wechat_menu():
 
 # ==================== 115网盘整理路由 ====================
 
-from media.scanner import scan_115_directory, get_directory_tree
+from media.scanner import scan_115_directory, get_directory_tree, strip_site_prefix
 from media.tmdb import identify_media, identify_batch, get_tmdb_api_key, set_tmdb_api_key
 from media.tmdb import _load_config as _tmdb_load_config
 from media.classifier import classify, get_all_categories
@@ -2392,6 +2392,48 @@ def media_organize():
         })
     except Exception as e:
         logger.error(f'[媒体] 整理失败: {e}')
+        return jsonify({'success': False, 'message': f'操作失败: {str(e)}'}), 500
+
+
+@app.route('/media/strip_prefix', methods=['POST'])
+def media_strip_prefix():
+    """去除文件名/文件夹名开头的站点前缀；apply=1 时真正调用115重命名"""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        items = data.get('items') or []
+        apply_now = str(data.get('apply', '')).lower() in ('1', 'true', 'yes')
+
+        changed = []
+        for it in items[:500]:
+            fid = str(it.get('fid') or '').strip()
+            name = (it.get('name') or '').strip()
+            if not fid or not name:
+                continue
+            new_name = strip_site_prefix(name)
+            if new_name and new_name != name:
+                changed.append({
+                    'fid': fid,
+                    'kind': it.get('kind', 'file'),
+                    'name': name,
+                    'new_name': new_name,
+                })
+
+        if not apply_now:
+            return jsonify({'success': True, 'count': len(changed), 'items': changed})
+
+        if not changed:
+            return jsonify({'success': True, 'message': '没有需要重命名的条目', 'renamed': 0})
+
+        logger.info(f'[去前缀] 开始重命名 {len(changed)} 项')
+        ok, msg = cloud115.rename_files([(c['fid'], c['new_name']) for c in changed])
+        if not ok:
+            logger.warning(f'[去前缀] 重命名失败: {msg}')
+            return jsonify({'success': False, 'message': msg, 'renamed': 0})
+        logger.info(f'[去前缀] 重命名完成: {len(changed)} 项')
+        return jsonify({'success': True, 'message': f'已重命名 {len(changed)} 项',
+                        'renamed': len(changed), 'items': changed})
+    except Exception as e:
+        logger.error(f'[去前缀] 异常: {e}')
         return jsonify({'success': False, 'message': f'操作失败: {str(e)}'}), 500
 
 

@@ -402,6 +402,34 @@ def move_files(file_ids, target_cid):
         return False, f'移动失败: {str(e)}'
 
 
+def rename_files(items):
+    """批量重命名文件/文件夹
+
+    Args:
+        items: [(fid, new_name), ...]
+    Returns:
+        (success, message)
+    """
+    cookie = get_cookie_string()
+    if not cookie:
+        return False, '未配置115 Cookie'
+    if not items:
+        return False, '没有需要重命名的条目'
+
+    try:
+        url = 'https://webapi.115.com/files/batch_rename'
+        data = {}
+        for fid, new_name in items:
+            data[f'files_new_name[{fid}]'] = new_name
+        resp = _request_with_retry('POST', url, max_retries=3, headers=_get_headers(), data=data, timeout=30)
+        result = resp.json()
+        if result.get('state') is True or result.get('errno') == 0:
+            return True, '重命名成功'
+        return False, f'重命名失败: {result.get("error") or "未知错误"}'
+    except Exception as e:
+        return False, f'重命名失败: {str(e)}'
+
+
 def get_video_files_recursive(cid, max_depth=5, current_depth=0, folder_name='', _visited=None):
     """递归获取目录下所有视频文件
 

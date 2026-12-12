@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, redirect, url_for, jsonify, Response, stream_with_context, session
+from flask import Flask, render_template, request, redirect, url_for, jsonify, Response, stream_with_context, session, send_file
 from flask_cors import CORS
 import pandas as pd
 import os
@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import hmac
+import hashlib
 import shutil
 import glob as glob_mod
 from datetime import datetime, timedelta
@@ -204,6 +205,16 @@ MAX_BACKUPS: int = 10
 data_lock: threading.Lock = threading.Lock()
 _movie_cache: Dict[str, Any] = {'hash': None, 'data': None}
 _wishlist_movie_cache: Dict[str, Any] = {'hash': None, 'data': None}
+# 海报本地缓存目录（TMDB 图片下载一次后由本地直接返回，避免每次打开详情都等外网）
+POSTER_DIR: str = os.path.join(DATA_DIR, 'posters')
+# 电影详情 TMDB 信息的磁盘缓存（跨重启生效，避免每次打开详情都重新请求 TMDB）
+DETAIL_TMDB_CACHE_FILE: str = os.path.join(DATA_DIR, 'detail_tmdb_cache.json')
+DETAIL_TMDB_CACHE_TTL: int = 7 * 24 * 3600
+_detail_tmdb_cache: Dict[str, Any] = {}
+_detail_cache_loaded: bool = False
+_detail_cache_lock: threading.Lock = threading.Lock()
+# 详情缓存的“未命中”标记（缓存里存 None 表示查询过但没有结果，要能区分“没查过”）
+_DETAIL_CACHE_MISS: Any = object()
 
 # ==================== 登录 & CSRF 配置 ====================
 
@@ -4713,6 +4724,100 @@ def save_movie_tmdb_id(movie_id: int):
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
+def _detail_cache_load() -> None:
+    """惰性加载详情 TMDB 缓存文件（只读一次）"""
+    global _detail_cache_loaded
+    if _detail_cache_loaded:
+        return
+    _detail_cache_loaded = True
+    try:
+        if os.path.exists(DETAIL_TMDB_CACHE_FILE):
+            with open(DETAIL_TMDB_CACHE_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _detail_tmdb_cache.update(data)
+    except Exception as e:
+        logger.debug(f'[电影详情] TMDB缓存读取失败: {e}')
+
+
+def _detail_cache_get(key: str) -> Any:
+    """取详情 TMDB 缓存
+
+    返回 _DETAIL_CACHE_MISS 表示没有缓存或已过期；缓存命中“无结果”时原样返回 None。
+    """
+    with _detail_cache_lock:
+        _detail_cache_load()
+        item = _detail_tmdb_cache.get(key)
+    if not item:
+        return _DETAIL_CACHE_MISS
+    if time.time() - float(item.get('ts', 0)) > DETAIL_TMDB_CACHE_TTL:
+        return _DETAIL_CACHE_MISS
+    return item.get('tmdb')
+
+
+def _detail_cache_put(key: str, tmdb_info: Optional[Dict[str, Any]]) -> None:
+    """写入详情 TMDB 缓存（含未命中结果，避免重复慢查询）"""
+    with _detail_cache_lock:
+        _detail_cache_load()
+        _detail_tmdb_cache[key] = {'ts': time.time(), 'tmdb': tmdb_info}
+        if len(_detail_tmdb_cache) > 3000:
+            ordered = sorted(_detail_tmdb_cache.items(), key=lambda kv: kv[1].get('ts', 0))
+            for k, _ in ordered[:1000]:
+                _detail_tmdb_cache.pop(k, None)
+        try:
+            tmp = DETAIL_TMDB_CACHE_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(_detail_tmdb_cache, f, ensure_ascii=False)
+            os.replace(tmp, DETAIL_TMDB_CACHE_FILE)
+        except Exception as e:
+            logger.debug(f'[电影详情] TMDB缓存写入失败: {e}')
+
+
+def _poster_local_url(poster_path: str, size: str = 'w300') -> str:
+    """把 TMDB 图片路径转为本地海报代理地址（首次下载后由本地直接返回）"""
+    return f"/poster?f={str(poster_path).lstrip('/')}&size={size}"
+
+
+@app.route('/poster')
+def tmdb_poster():
+    """TMDB 海报本地代理 + 磁盘缓存：第一次从 TMDB 取，之后全部走本地文件"""
+    f = (request.args.get('f') or '').strip().lstrip('/')
+    size = (request.args.get('size') or 'w300').strip()
+    if not f or '/' in f or '..' in f:
+        return '', 404
+    if size not in ('w92', 'w154', 'w185', 'w300', 'w342', 'w500', 'original'):
+        size = 'w300'
+    fname = f'{size}_{hashlib.md5(f.encode("utf-8")).hexdigest()}.jpg'
+    path = os.path.join(POSTER_DIR, fname)
+    if os.path.exists(path):
+        return send_file(path, mimetype='image/jpeg', max_age=2592000, conditional=True)
+    url = f'https://image.tmdb.org/t/p/{size}/{f}'
+    content = b''
+    try:
+        import requests as _rq
+        resp = _rq.get(url, timeout=15)
+        if resp.status_code == 200:
+            content = resp.content
+        else:
+            # 代理不通时退回直连
+            resp = _rq.get(url, timeout=15, proxies={'http': None, 'https': None})
+            if resp.status_code == 200:
+                content = resp.content
+            else:
+                logger.debug(f'[海报] 下载失败 {resp.status_code} {url}')
+    except Exception as e:
+        logger.debug(f'[海报] 下载异常 {url}: {e}')
+    if not content:
+        return '', 404
+    try:
+        os.makedirs(POSTER_DIR, exist_ok=True)
+        with open(path, 'wb') as fp:
+            fp.write(content)
+    except Exception as e:
+        logger.debug(f'[海报] 缓存写入失败 {fname}: {e}')
+    return send_file(path, mimetype='image/jpeg', max_age=2592000, conditional=True)
+
+
 @app.route('/movies/detail/<int:movie_id>')
 def movies_detail(movie_id: int):
     """获取电影详情（聚合电影信息、TMDB信息、转存历史）
@@ -4791,7 +4896,12 @@ def movies_detail(movie_id: int):
             # ids_info.tmdb_id 给前端 meta-chip 用：展示纯 ID；另外返回 tmdb_media_type 控制类型标签
             ids_info = {'imdb_id': imdb_id, 'tmdb_id': tmdb_id, 'tmdb_media_type': tmdb_media_type}
 
-            if get_tmdb_api_key():
+            # 详情 TMDB 信息走磁盘缓存：同一部片第二次打开直接命中，不再请求 TMDB
+            cache_key = f'{imdb_id}|{tmdb_id}|{name}'
+            cached = _detail_cache_get(cache_key)
+            if cached is not _DETAIL_CACHE_MISS:
+                tmdb_info = cached
+            elif get_tmdb_api_key():
                 result = None
                 # 1. 优先按 IMDb 编号精确查询（零歧义，解决同名电影卡片串信息）
                 if imdb_id:
@@ -4809,13 +4919,14 @@ def movies_detail(movie_id: int):
                     result, _ = identify_media(name)
                 if result and result.get('poster_path'):
                     tmdb_info = {
-                        'url': f"https://image.tmdb.org/t/p/w300{result['poster_path']}",
+                        'url': _poster_local_url(result['poster_path']),
                         'year': result.get('year', ''),
                         'rating': str(result.get('vote_average', '')) if result.get('vote_average') else '',
                         'overview': result.get('overview', ''),
                         'source': 'imdb' if imdb_id else ('tmdb' if tmdb_id else 'name'),
                         'tmdb_id': result.get('tmdb_id', ''),
                     }
+                _detail_cache_put(cache_key, tmdb_info)
         except Exception as te:
             logger.debug(f'[电影详情] TMDB获取失败: {te}')
 

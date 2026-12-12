@@ -2280,6 +2280,47 @@
 
         var _currentDetailCtx = null;  // {id, page, url, name}
 
+        // ==================== 详情预取（鼠标悬停即开始加载，点开秒显示） ====================
+        var _detailPrefetch = {};      // key -> {promise, data}
+        var _DETAIL_PREFETCH_MAX = 30;
+
+        function _detailKey(movieId, page, doubanUrl) {
+            return movieId + '|' + (page === undefined || page === null ? '' : page) + '|' + (doubanUrl || '');
+        }
+
+        function prefetchMovieDetail(movieId, page, doubanUrl) {
+            var key = _detailKey(movieId, page, doubanUrl);
+            if (_detailPrefetch[key]) return _detailPrefetch[key];
+            var qs = 'page=' + encodeURIComponent(page);
+            if (doubanUrl) qs += '&url=' + encodeURIComponent(doubanUrl);
+            var item = { promise: null, data: null };
+            _detailPrefetch[key] = item;
+            var keys = Object.keys(_detailPrefetch);
+            if (keys.length > _DETAIL_PREFETCH_MAX) {
+                for (var i = 0; i < keys.length - _DETAIL_PREFETCH_MAX; i++) {
+                    if (keys[i] !== key) delete _detailPrefetch[keys[i]];
+                }
+            }
+            item.promise = apiFetch('/movies/detail/' + movieId + '?' + qs)
+                .then(function (resp) { return resp.json(); })
+                .then(function (result) {
+                    if (result && result.success) {
+                        item.data = result;
+                        // 顺手把海报图下载到浏览器缓存，点开时不再白屏等图
+                        if (result.tmdb && result.tmdb.url) {
+                            var img = new Image();
+                            img.src = result.tmdb.url;
+                        }
+                    }
+                    return result;
+                })
+                .catch(function () {
+                    delete _detailPrefetch[key];
+                    return null;
+                });
+            return item;
+        }
+
         async function showMovieDetail(movieId, page, doubanUrl) {
             var content = document.getElementById('detailContent');
             if (!content) return;
@@ -2287,9 +2328,15 @@
             // 先把当前电影上下文存下（TMDB手动识别模态要用）
             _currentDetailCtx = { id: movieId, page: page, url: doubanUrl || '', name: '' };
 
-            content.className = 'd-flex justify-content-center align-items-center';
-            content.style.minHeight = '200px';
-            content.innerHTML = '<div class="spinner-border spinner-border-sm text-primary me-2"></div>加载中...';
+            var prefetched = _detailPrefetch[_detailKey(movieId, page, doubanUrl)] || null;
+            var preData = prefetched && prefetched.data ? prefetched.data : null;
+
+            // 已经预取到数据时不显示加载中，直接渲染
+            if (!preData) {
+                content.className = 'd-flex justify-content-center align-items-center';
+                content.style.minHeight = '200px';
+                content.innerHTML = '<div class="spinner-border spinner-border-sm text-primary me-2"></div>加载中...';
+            }
 
             if (!_detailOffcanvas) {
                 _detailOffcanvas = new bootstrap.Offcanvas(document.getElementById('movieDetailOffcanvas'));
@@ -2297,14 +2344,21 @@
             _detailOffcanvas.show();
 
             try {
-                var qs = 'page=' + encodeURIComponent(page);
-                if (doubanUrl) qs += '&url=' + encodeURIComponent(doubanUrl);
-                var resp = await apiFetch('/movies/detail/' + movieId + '?' + qs);
-                var result = await resp.json();
-                if (!result.success) {
+                var result = preData;
+                if (!result) {
+                    if (prefetched) {
+                        result = await prefetched.promise;
+                    } else {
+                        var qs = 'page=' + encodeURIComponent(page);
+                        if (doubanUrl) qs += '&url=' + encodeURIComponent(doubanUrl);
+                        var resp = await apiFetch('/movies/detail/' + movieId + '?' + qs);
+                        result = await resp.json();
+                    }
+                }
+                if (!result || !result.success) {
                     content.className = '';
                     content.style.minHeight = '';
-                    content.innerHTML = '<div class="alert alert-danger m-3">' + escapeHtml(result.message || '加载失败') + '</div>';
+                    content.innerHTML = '<div class="alert alert-danger m-3">' + escapeHtml((result && result.message) || '加载失败') + '</div>';
                     return;
                 }
                 if (result.movie && result.movie.name) {

@@ -199,6 +199,7 @@
                         <i class="bi bi-search me-1"></i>搜索
                     </button>
                 </div>
+                <div id="manualSearchFeedback" class="d-none"></div>
                 <div id="manualSearchResults" style="max-height: 400px; overflow-y: auto;">
                     <p class="text-muted text-center">输入名称后点击搜索</p>
                 </div>
@@ -713,6 +714,7 @@ function renderIdentifiedResults() {
                         <div>
                             <span class="fw-bold">${escapeHtml(tmdb.title)}</span>
                             <span class="text-muted small ms-1">(${escapeHtml(tmdb.year) || '?'})</span>
+                            ${item.manual ? '<span class="badge bg-success ms-1">手动</span>' : ''}
                             <br><span class="text-muted small">${tmdb.genres ? tmdb.genres.map(g => escapeHtml(g)).join(' / ') : ''}</span>
                         </div>
                     </div>
@@ -850,6 +852,9 @@ function openManualSearch(index) {
     const file = scannedFiles[index];
     document.getElementById('manualSearchQuery').value = file.cleaned_name;
     document.getElementById('manualSearchResults').innerHTML = '<p class="text-muted text-center">输入名称后点击搜索</p>';
+    const fb = document.getElementById('manualSearchFeedback');
+    fb.className = 'd-none';
+    fb.innerHTML = '';
     new bootstrap.Modal(document.getElementById('manualSearchModal')).show();
 }
 
@@ -902,16 +907,42 @@ function selectManualResult(resultIndex) {
     const results = window._manualSearchResults;
     if (!results || !results[resultIndex]) return;
     const r = results[resultIndex];
-    identifiedResults[manualSearchIndex] = {
-        ...scannedFiles[manualSearchIndex],
+    const idx = manualSearchIndex;
+    const primary = r.primary || '电影';
+    const secondary = r.secondary || (primary === '电影' ? '华语电影' : '国产剧');
+    identifiedResults[idx] = {
+        ...scannedFiles[idx],
         tmdb: r,
-        primary: r.primary || '',
-        secondary: r.secondary || '',
+        primary: primary,
+        secondary: secondary,
         identified: true,
+        manual: true,
     };
-    renderIdentifiedResults();
-    bootstrap.Modal.getInstance(document.getElementById('manualSearchModal')).hide();
-    showToast(`已手动识别: ${r.title}`, 'success');
+    // 模态框内即时反馈，确认到底选中了哪一部
+    const fb = document.getElementById('manualSearchFeedback');
+    fb.className = 'alert alert-success py-2 small mb-3';
+    fb.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i>已选择 <strong>${escapeHtml(r.title)}</strong>`
+        + `（${escapeHtml(r.year) || '?'}）→ ${escapeHtml(primary)} / ${escapeHtml(secondary)}，该行已勾选，可直接整理`;
+    setTimeout(() => {
+        const modalEl = document.getElementById('manualSearchModal');
+        const inst = bootstrap.Modal.getInstance(modalEl);
+        if (inst) inst.hide();
+        renderIdentifiedResults();
+        showToast(`已手动识别: ${r.title} → ${primary} / ${secondary}`, 'success');
+        // 等模态框关闭动画结束（body 解除滚动锁定）后再滚动定位
+        setTimeout(() => highlightRow(idx), 350);
+    }, 700);
+}
+
+// 手动识别完成后高亮并滚动到对应行，避免长列表里看不到变化
+function highlightRow(index) {
+    const cb = document.querySelector(`.file-checkbox[data-index="${index}"]`);
+    if (!cb) return;
+    const tr = cb.closest('tr');
+    if (!tr) return;
+    tr.scrollIntoView({behavior: 'smooth', block: 'center'});
+    tr.classList.add('table-success');
+    setTimeout(() => tr.classList.remove('table-success'), 2500);
 }
 
 // 加载已保存的分类根目录

@@ -755,11 +755,29 @@ function changePrimary(index, primary) {
     }
     // 手动选择分类后自动勾选该行，方便整理
     autoCheckRow(index);
+    notifyCategoryChange(index);
 }
 
 function changeSecondary(index, secondary) {
     identifiedResults[index].secondary = secondary;
     autoCheckRow(index);
+    notifyCategoryChange(index);
+}
+
+// 手动改分类后的反馈：提示最终分类 + 行内闪烁
+function notifyCategoryChange(index) {
+    const item = identifiedResults[index];
+    if (!item) return;
+    const primary = item.primary || '';
+    const secondary = item.secondary || '';
+    if (!primary || !secondary) {
+        showToast('分类设置不完整，该行不会被整理', 'warning');
+        return;
+    }
+    const rawName = item.name || '';
+    const name = rawName.length > 24 ? rawName.substring(0, 24) + '...' : rawName;
+    showToast(`已设置分类: ${name} → ${primary} / ${secondary}，已勾选参与整理`, 'success');
+    highlightRow(index);
 }
 
 function autoCheckRow(index) {
@@ -940,7 +958,11 @@ function highlightRow(index) {
     if (!cb) return;
     const tr = cb.closest('tr');
     if (!tr) return;
-    tr.scrollIntoView({behavior: 'smooth', block: 'center'});
+    // 只在行不在可视区域内时才滚动，避免刚点完下拉框页面乱跳
+    const rect = tr.getBoundingClientRect();
+    if (rect.top < 0 || rect.bottom > window.innerHeight) {
+        tr.scrollIntoView({behavior: 'smooth', block: 'center'});
+    }
     tr.classList.add('table-success');
     setTimeout(() => tr.classList.remove('table-success'), 2500);
 }

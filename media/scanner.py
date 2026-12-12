@@ -26,12 +26,17 @@ def strip_site_prefix(name, max_rounds=3):
     """
     if not name:
         return name
+    original = name
     for _ in range(max_rounds):
         m = _SITE_BRACKET_RE.match(name)
         if not m or not _SITE_HINT_RE.search(m.group(1)):
             break
         name = name[m.end():]
-    return name.strip()
+    stripped = name.strip()
+    # 剥完只剩扩展名（如【广告 www.x.com】.mkv → .mkv）时放弃，避免产生无意义的文件名
+    if not stripped or re.fullmatch(r'\.\w{1,6}', stripped):
+        return original
+    return stripped
 
 
 def parse_media_name(filename):
@@ -148,8 +153,10 @@ def scan_junk_files(cid, max_bytes=JUNK_MAX_BYTES, max_depth=6, _depth=0, _visit
             junk.extend(scan_junk_files(item['cid'], max_bytes, max_depth,
                                         _depth + 1, _visited, sub_path))
         elif item['type'] == 'file':
-            ext = os.path.splitext(item['name'])[1].lower()
-            if ext in JUNK_EXTENSIONS and item.get('size', 0) < max_bytes:
+            # 用 endswith 而非 splitext：splitext('.mkv') 会当成无扩展名
+            name_low = (item['name'] or '').lower()
+            if any(name_low.endswith(ext) for ext in JUNK_EXTENSIONS) \
+                    and item.get('size', 0) < max_bytes:
                 junk.append({
                     'fid': item['fid'],
                     'name': item['name'],

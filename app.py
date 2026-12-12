@@ -1538,9 +1538,9 @@ def _clean_junk_in_dir(cid: str) -> None:
 
 
 def _post_transfer_maintenance(cid: str) -> None:
-    """转存完成后的自动处理：先去站点前缀，再清理无效小文件"""
-    _auto_strip_prefixes_in_dir(cid)
+    """转存完成后的自动处理：先清理无效小文件（含带前缀的广告文件），再去站点前缀"""
     _clean_junk_in_dir(cid)
+    _auto_strip_prefixes_in_dir(cid)
 
 
 def _resolve_clean_cid(save_path: Optional[str]) -> str:

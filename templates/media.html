@@ -674,17 +674,21 @@ function renderIdentifiedResults() {
         const safeItemName = escapeHtml(item.name);
         const displayName = item.name.length > 40 ? escapeHtml(item.name.substring(0, 40) + '...') : safeItemName;
         if (!item.identified) {
+            // 未识别行也带上默认分类，保证界面显示值与提交值一致
+            const curPrimary = item.primary || '电影';
+            const secList = categories[curPrimary] || categories['电影'];
+            const curSecondary = item.secondary || secList[0];
             html += `<tr>
                 <td><input type="checkbox" class="file-checkbox" data-index="${i}"></td>
                 <td title="${safeItemName}">${displayName}</td>
                 <td class="text-muted">未识别 ${item.primary ? '<span class="badge bg-info text-dark ms-1">已分类</span>' : ''}</td>
                 <td>
-                    <select class="form-select form-select-sm" onchange="changePrimary(${i}, this.value)" style="width:auto;display:inline-block;">
-                        <option value="电影" ${item.primary === '电影' ? 'selected' : ''}>电影</option>
-                        <option value="电视剧" ${item.primary === '电视剧' ? 'selected' : ''}>电视剧</option>
+                    <select class="form-select form-select-sm cat-primary" data-index="${i}" onchange="changePrimary(${i}, this.value)" style="width:auto;display:inline-block;">
+                        <option value="电影" ${curPrimary === '电影' ? 'selected' : ''}>电影</option>
+                        <option value="电视剧" ${curPrimary === '电视剧' ? 'selected' : ''}>电视剧</option>
                     </select>
-                    <select class="form-select form-select-sm ms-1" onchange="changeSecondary(${i}, this.value)" style="width:auto;display:inline-block;" id="secondary-${i}">
-                        ${(categories[item.primary] || categories['电影']).map(c => `<option value="${c}" ${c === item.secondary ? 'selected' : ''}>${c}</option>`).join('')}
+                    <select class="form-select form-select-sm ms-1 cat-secondary" data-index="${i}" onchange="changeSecondary(${i}, this.value)" style="width:auto;display:inline-block;" id="secondary-${i}">
+                        ${secList.map(c => `<option value="${c}" ${c === curSecondary ? 'selected' : ''}>${c}</option>`).join('')}
                     </select>
                 </td>
                 <td><button class="btn btn-outline-primary btn-sm" onclick="identifySingle(${i})"><i class="bi bi-magic"></i></button>
@@ -714,10 +718,10 @@ function renderIdentifiedResults() {
                     </div>
                 </td>
                 <td>
-                    <select class="form-select form-select-sm" onchange="changePrimary(${i}, this.value)" style="width:auto;display:inline-block;">
+                    <select class="form-select form-select-sm cat-primary" data-index="${i}" onchange="changePrimary(${i}, this.value)" style="width:auto;display:inline-block;">
                         ${primaryOptions}
                     </select>
-                    <select class="form-select form-select-sm ms-1" onchange="changeSecondary(${i}, this.value)" style="width:auto;display:inline-block;" id="secondary-${i}">
+                    <select class="form-select form-select-sm ms-1 cat-secondary" data-index="${i}" onchange="changeSecondary(${i}, this.value)" style="width:auto;display:inline-block;" id="secondary-${i}">
                         ${secondaryOptions}
                     </select>
                 </td>
@@ -776,25 +780,37 @@ async function organizeAll() {
     }
 
     const fileList = [];
-    let skipped = 0;
+    const skippedNames = [];
     checked.forEach(cb => {
         const index = parseInt(cb.dataset.index);
         const item = identifiedResults[index];
-        if (item && item.primary && item.secondary) {
-            fileList.push({
-                fid: item.fid,
-                name: item.name,
-                primary: item.primary,
-                secondary: item.secondary,
-                parent_id: item.parent_id || '',
-            });
-        } else {
-            skipped++;
+        if (!item) {
+            skippedNames.push(`第 ${index + 1} 行`);
+            return;
         }
+        // 以界面下拉框当前显示值为准：未识别行虽显示默认分类，数据里可能是空，直接取数据会被静默跳过
+        const pSel = document.querySelector(`.cat-primary[data-index="${index}"]`);
+        const sSel = document.querySelector(`.cat-secondary[data-index="${index}"]`);
+        const primary = (pSel && pSel.value) || item.primary || '';
+        const secondary = (sSel && sSel.value) || item.secondary || '';
+        if (!primary || !secondary || !item.fid) {
+            skippedNames.push(item.name);
+            return;
+        }
+        item.primary = primary;
+        item.secondary = secondary;
+        fileList.push({
+            fid: item.fid,
+            name: item.name,
+            primary: primary,
+            secondary: secondary,
+            parent_id: item.parent_id || '',
+        });
     });
 
     if (fileList.length === 0) {
-        showToast('没有可整理的文件，请先选择分类', 'danger');
+        const detail = skippedNames.length > 0 ? `: ${skippedNames.slice(0, 3).join('、')}` : '';
+        showToast(`没有可整理的文件，请先选择分类${detail}`, 'danger');
         return;
     }
 
@@ -813,7 +829,7 @@ async function organizeAll() {
             const failCount = result.results.failed.length;
             let msg = `整理完成: ${succCount} 成功`;
             if (failCount > 0) msg += `, ${failCount} 失败`;
-            if (skipped > 0) msg += `, ${skipped} 个未分类被跳过`;
+            if (skippedNames.length > 0) msg += `, ${skippedNames.length} 个未分类被跳过: ${skippedNames.slice(0, 3).join('、')}`;
             showToast(msg, failCount > 0 ? 'warning' : 'success');
             if (failCount > 0) {
                 const failMsg = result.results.failed.map(f => `${f.name}: ${f.reason}`).join('\n');

@@ -2463,7 +2463,7 @@ def media_organize():
         source_cid = data.get('source_cid', '0')
         if not file_list:
             return jsonify({'success': False, 'message': '没有要整理的文件'})
-        logger.info(f'[整理] 开始整理 {len(file_list)} 个文件, 根目录:{root_cid}')
+        logger.info(f'[整理] 开始整理 {len(file_list)} 个文件, 根目录:{root_cid}, 源目录:{source_cid}')
         results = organize_files(file_list, root_cid, source_cid)
         success_count = len(results["success"])
         fail_count = len(results["failed"])

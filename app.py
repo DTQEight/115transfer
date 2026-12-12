@@ -1497,7 +1497,7 @@ def get_or_create_page_dir(page_num, prefix=''):
 
 # ==================== 转存后自动清理无效小文件 ====================
 # 转存后文件落地有延迟（离线任务下载完成才出现），分几次延迟扫描
-AUTO_CLEAN_DELAYS: Tuple[int, ...] = (300, 1200, 3600)  # 5 / 20 / 60 分钟后各清理一次
+AUTO_CLEAN_DELAYS: Tuple[int, ...] = (30, 300, 1200, 3600)  # 30秒 / 5 / 20 / 60 分钟后各清理一次
 
 
 def _clean_junk_in_dir(cid: str) -> None:
@@ -1549,7 +1549,7 @@ def _schedule_auto_clean(save_path: Optional[str]) -> None:
             )
         except Exception as e:
             logger.warning(f'[自动清理] 登记失败: {e}')
-    logger.info(f'[自动清理] 已登记目录 {cid} 的自动清理（5/20/60 分钟后）')
+    logger.info(f'[自动清理] 已登记目录 {cid} 的自动清理（30秒/5/20/60 分钟后）')
 
 
 @app.route('/cloud115/batch_transfer', methods=['POST'])

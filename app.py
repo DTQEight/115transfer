@@ -1495,9 +1495,24 @@ def get_or_create_page_dir(page_num, prefix=''):
     return None
 
 
-# ==================== 转存后自动清理无效小文件 ====================
+# ==================== 转存后自动处理（去前缀 + 清理无效小文件） ====================
 # 转存后文件落地有延迟（离线任务下载完成才出现），分几次延迟扫描
-AUTO_CLEAN_DELAYS: Tuple[int, ...] = (30, 300, 1200, 3600)  # 30秒 / 5 / 20 / 60 分钟后各清理一次
+AUTO_CLEAN_DELAYS: Tuple[int, ...] = (30, 300, 1200, 3600)  # 30秒 / 5 / 20 / 60 分钟后各执行一次
+
+
+def _auto_strip_prefixes_in_dir(cid: str) -> None:
+    """去掉指定目录下文件夹/文件名的站点前缀（转存完成后自动执行）"""
+    try:
+        changed = strip_prefixes_recursive(cid)
+    except Exception as e:
+        logger.warning(f'[自动改名] 扫描失败 cid={cid}: {e}')
+        return
+    if not changed:
+        logger.info(f'[自动改名] cid={cid} 未发现站点前缀')
+        return
+    for kind, fid, old_name, new_name in changed[:10]:
+        logger.info(f'[自动改名] cid={cid} {kind} {old_name} -> {new_name}')
+    logger.info(f'[自动改名] cid={cid} 已重命名 {len(changed)} 项')
 
 
 def _clean_junk_in_dir(cid: str) -> None:
@@ -1522,6 +1537,12 @@ def _clean_junk_in_dir(cid: str) -> None:
         logger.warning(f'[自动清理] cid={cid} 删除失败: {msg}')
 
 
+def _post_transfer_maintenance(cid: str) -> None:
+    """转存完成后的自动处理：先去站点前缀，再清理无效小文件"""
+    _auto_strip_prefixes_in_dir(cid)
+    _clean_junk_in_dir(cid)
+
+
 def _resolve_clean_cid(save_path: Optional[str]) -> str:
     """转存目标目录：优先页面子目录，其次默认转存目录"""
     if save_path:
@@ -1531,25 +1552,25 @@ def _resolve_clean_cid(save_path: Optional[str]) -> str:
 
 
 def _schedule_auto_clean(save_path: Optional[str]) -> None:
-    """转存成功后登记自动清理；根目录(0)不清理，避免全盘扫描"""
+    """转存成功后登记自动处理；根目录(0)不处理，避免全盘扫描"""
     cid = _resolve_clean_cid(save_path)
     if cid == '0':
-        logger.info('[自动清理] 转存目录为根目录，跳过自动清理')
+        logger.info('[转存后处理] 转存目录为根目录，跳过自动处理')
         return
     if _scheduler is None:
-        logger.info('[自动清理] 调度器未启动，跳过自动清理')
+        logger.info('[转存后处理] 调度器未启动，跳过自动处理')
         return
     for delay in AUTO_CLEAN_DELAYS:
         try:
             _scheduler.add_job(
-                _clean_junk_in_dir, trigger='date',
+                _post_transfer_maintenance, trigger='date',
                 run_date=get_beijing_time() + timedelta(seconds=delay),
-                args=[cid], id=f'auto_clean_{cid}_{delay}',
+                args=[cid], id=f'auto_after_transfer_{cid}_{delay}',
                 replace_existing=True, max_instances=1, coalesce=True,
             )
         except Exception as e:
-            logger.warning(f'[自动清理] 登记失败: {e}')
-    logger.info(f'[自动清理] 已登记目录 {cid} 的自动清理（30秒/5/20/60 分钟后）')
+            logger.warning(f'[转存后处理] 登记失败: {e}')
+    logger.info(f'[转存后处理] 已登记目录 {cid} 的自动去前缀+清理（30秒/5/20/60 分钟后）')
 
 
 @app.route('/cloud115/batch_transfer', methods=['POST'])
@@ -2194,7 +2215,8 @@ def wechat_menu():
 
 # ==================== 115网盘整理路由 ====================
 
-from media.scanner import scan_115_directory, get_directory_tree, strip_site_prefix, scan_junk_files, JUNK_MAX_BYTES
+from media.scanner import (scan_115_directory, get_directory_tree, strip_site_prefix,
+                          scan_junk_files, JUNK_MAX_BYTES, strip_prefixes_recursive)
 from media.tmdb import identify_media, identify_batch, get_tmdb_api_key, set_tmdb_api_key
 from media.tmdb import _load_config as _tmdb_load_config
 from media.classifier import classify, get_all_categories

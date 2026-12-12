@@ -154,6 +154,35 @@ def scan_junk_files(cid, max_bytes=JUNK_MAX_BYTES, max_depth=6, _depth=0, _visit
     return junk
 
 
+def strip_prefixes_recursive(cid, max_depth=4, _depth=0, _visited=None):
+    """递归重命名带站点前缀的文件夹/文件（转存后自动执行，无预览）
+
+    只用 strip_site_prefix 的保守规则：仅剥离开头含域名/站点关键词的方括号块。
+    返回已成功重命名的明细 [(kind, fid, old_name, new_name), ...]
+    """
+    if _depth >= max_depth:
+        return []
+    if _visited is None:
+        _visited = set()
+    if cid in _visited:
+        return []
+    _visited.add(cid)
+
+    changed = []
+    for item in _list_all_entries(cid):
+        old_name = item.get('name') or ''
+        new_name = strip_site_prefix(old_name)
+        fid = item.get('cid') if item['type'] == 'dir' else item.get('fid')
+        if fid and new_name and new_name != old_name:
+            ok, msg = cloud115.rename_files([(fid, new_name)])
+            if ok:
+                changed.append((item['type'], str(fid), old_name, new_name))
+        if item['type'] == 'dir':
+            changed.extend(strip_prefixes_recursive(item['cid'], max_depth,
+                                                    _depth + 1, _visited))
+    return changed
+
+
 def scan_115_directory(cid, recursive=True):
     """扫描115目录，返回视频文件列表（带解析信息）"""
     if recursive:

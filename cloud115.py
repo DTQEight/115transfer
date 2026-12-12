@@ -54,7 +54,11 @@ def update_config(mutator):
 
 
 def _request_with_retry(method, url, max_retries=3, **kwargs):
-    """带重试的请求，遇到405/429/5xx/连接错误自动重试"""
+    """带重试的请求，遇到429/5xx/连接错误自动重试
+
+    405 不重试：115 返回 405 时通常是 Tengine 风控页（请求过频），
+    短时间内重试只会加重封禁，直接失败让上层提示更合理。
+    """
     resp = None
     for attempt in range(max_retries):
         try:
@@ -62,7 +66,7 @@ def _request_with_retry(method, url, max_retries=3, **kwargs):
                 resp = requests.get(url, **kwargs)
             else:
                 resp = requests.post(url, **kwargs)
-            if resp.status_code in (405, 429, 500, 502, 503):
+            if resp.status_code in (429, 500, 502, 503):
                 if attempt < max_retries - 1:
                     time.sleep(1 * (attempt + 1))
                     continue

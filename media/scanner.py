@@ -2,8 +2,12 @@
 import re
 import sys
 import os
+import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import cloud115
+
+# 递归扫描时的请求间隔（秒）：115 对高频请求会返回 405 风控页，放慢可降低触发概率
+API_GAP = 0.3
 
 
 # 开头的方括号块（【...】 [ ... ] （...） 等）
@@ -134,6 +138,8 @@ def scan_junk_files(cid, max_bytes=JUNK_MAX_BYTES, max_depth=6, _depth=0, _visit
     if cid in _visited:
         return []
     _visited.add(cid)
+    if _depth > 0:
+        time.sleep(API_GAP)  # 降低递归时对 115 的请求频率
 
     junk = []
     for item in _list_all_entries(cid):
@@ -167,6 +173,8 @@ def strip_prefixes_recursive(cid, max_depth=4, _depth=0, _visited=None):
     if cid in _visited:
         return []
     _visited.add(cid)
+    if _depth > 0:
+        time.sleep(API_GAP)  # 降低递归时对 115 的请求频率
 
     changed = []
     for item in _list_all_entries(cid):

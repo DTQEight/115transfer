@@ -106,7 +106,7 @@ def parse_media_name(filename):
 
 
 # 疑似无效小文件的扩展名（广告/占位文件）与体积上限
-JUNK_EXTENSIONS = {'.mp4', '.mkv', '.doc', '.docx', '.png'}
+JUNK_EXTENSIONS = {'.mp4', '.mkv', '.doc', '.docx', '.png', '.pdf'}
 JUNK_MAX_BYTES = 5 * 1024 * 1024
 
 

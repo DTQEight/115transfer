@@ -1452,6 +1452,7 @@ def cloud115_transfer(movie_id, page):
         dir_info = f'（保存到: {dir_name}）' if save_path else ''
         if success:
             logger.info(f'[转存] 成功: {movie_name} (ID:{movie_id}, 页:{page})')
+            _schedule_auto_clean(save_path)
         else:
             logger.warning(f'[转存] 失败: {movie_name} - {msg}')
         # 记录转存历史
@@ -1492,6 +1493,63 @@ def get_or_create_page_dir(page_num, prefix=''):
                 if item.get('type') == 'dir' and item.get('name') == dir_name:
                     return item['cid']
     return None
+
+
+# ==================== 转存后自动清理无效小文件 ====================
+# 转存后文件落地有延迟（离线任务下载完成才出现），分几次延迟扫描
+AUTO_CLEAN_DELAYS: Tuple[int, ...] = (300, 1200, 3600)  # 5 / 20 / 60 分钟后各清理一次
+
+
+def _clean_junk_in_dir(cid: str) -> None:
+    """扫描并删除指定目录下的无效小文件（转存完成后自动执行）"""
+    try:
+        junk = scan_junk_files(cid)
+    except Exception as e:
+        logger.warning(f'[自动清理] 扫描失败 cid={cid}: {e}')
+        return
+    if not junk:
+        logger.info(f'[自动清理] cid={cid} 未发现无效文件')
+        return
+    try:
+        ok, msg = cloud115.delete_files([(j['fid'], j['parent_id']) for j in junk])
+    except Exception as e:
+        logger.warning(f'[自动清理] 删除异常 cid={cid}: {e}')
+        return
+    if ok:
+        names = '、'.join(j['name'] for j in junk[:5])
+        logger.info(f'[自动清理] cid={cid} 已删除 {len(junk)} 个无效文件: {names}')
+    else:
+        logger.warning(f'[自动清理] cid={cid} 删除失败: {msg}')
+
+
+def _resolve_clean_cid(save_path: Optional[str]) -> str:
+    """转存目标目录：优先页面子目录，其次默认转存目录"""
+    if save_path:
+        return str(save_path)
+    cid, _name = cloud115.get_default_save_path()
+    return str(cid or '0')
+
+
+def _schedule_auto_clean(save_path: Optional[str]) -> None:
+    """转存成功后登记自动清理；根目录(0)不清理，避免全盘扫描"""
+    cid = _resolve_clean_cid(save_path)
+    if cid == '0':
+        logger.info('[自动清理] 转存目录为根目录，跳过自动清理')
+        return
+    if _scheduler is None:
+        logger.info('[自动清理] 调度器未启动，跳过自动清理')
+        return
+    for delay in AUTO_CLEAN_DELAYS:
+        try:
+            _scheduler.add_job(
+                _clean_junk_in_dir, trigger='date',
+                run_date=get_beijing_time() + timedelta(seconds=delay),
+                args=[cid], id=f'auto_clean_{cid}_{delay}',
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+        except Exception as e:
+            logger.warning(f'[自动清理] 登记失败: {e}')
+    logger.info(f'[自动清理] 已登记目录 {cid} 的自动清理（5/20/60 分钟后）')
 
 
 @app.route('/cloud115/batch_transfer', methods=['POST'])
@@ -1538,6 +1596,8 @@ def cloud115_batch_transfer():
         fail_count = len(results) - success_count
         dir_info = f"（保存到: {'想看' if is_wish else ''}第{page_num}页）" if save_path else ''
         logger.info(f'[批量转存] 页码:{page_num}, 成功:{success_count}, 失败:{fail_count}')
+        if success_count:
+            _schedule_auto_clean(save_path)
         # 记录转存历史
         try:
             transfer_history.add_batch_records(results, page=page_num, movie_map=movie_map,
@@ -1726,6 +1786,8 @@ def wechat_callback():
                 else:
                     success, msg_text = cloud115.add_offline_task(content)
                     reply = f'转存结果: {msg_text}'
+                    if success:
+                        _schedule_auto_clean(None)
                     if not success:
                         wechat_work.send_wechat_message(f'[115Transfer] 转存失败: {msg_text}\n磁力链接: {content[:50]}...')
                     # 记录转存历史
@@ -1795,6 +1857,8 @@ def wechat_callback():
                             fail_count = len(results) - success_count
                             dir_info = f'（保存到: 第{page_num}页）' if save_path else ''
                             reply = f'批量转存完成{dir_info}\n页码: {page_num}\n成功: {success_count}\n失败: {fail_count}'
+                            if success_count:
+                                _schedule_auto_clean(save_path)
                             if fail_count > 0:
                                 wechat_work.send_wechat_message(f'[115Transfer] 批量转存部分失败\n页码: {page_num}\n成功: {success_count}\n失败: {fail_count}')
                             # 记录转存历史
@@ -2925,6 +2989,8 @@ def baidu_save():
             result = _resolve_magnet(tid, title)
             magnet = result['magnet']
         success, msg = cloud115.add_offline_task(magnet)
+        if success:
+            _schedule_auto_clean(None)
         # 记录转存历史
         try:
             transfer_history.add_record(

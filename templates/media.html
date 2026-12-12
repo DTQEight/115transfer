@@ -216,7 +216,7 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
-                <p class="text-muted small mb-2">以下条目会直接在 115 网盘上重命名，取消勾选可跳过：</p>
+                <p class="text-muted small mb-2">以下文件夹会直接在 115 网盘上重命名（只改文件夹名，里面的文件不动），取消勾选可跳过：</p>
                 <div id="stripPrefixList"></div>
             </div>
             <div class="modal-footer">
@@ -403,7 +403,7 @@ async function stripPrefixPreview() {
         showToast('请先扫描文件', 'danger');
         return;
     }
-    // 收集候选：文件夹（按 parent_id 去重）+ 视频文件
+    // 只收集文件夹（按 parent_id 去重）：文件夹里的文件不改名，无效文件交给清理
     const items = [];
     const dirSeen = {};
     scannedFiles.forEach(f => {
@@ -411,7 +411,6 @@ async function stripPrefixPreview() {
             dirSeen[f.parent_id] = true;
             items.push({fid: f.parent_id, name: f.folder_name, kind: 'dir'});
         }
-        items.push({fid: f.fid, name: f.name, kind: 'file'});
     });
     showLoading();
     try {

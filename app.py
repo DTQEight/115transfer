@@ -1501,7 +1501,7 @@ AUTO_CLEAN_DELAYS: Tuple[int, ...] = (30, 300, 1200, 3600)  # 30秒 / 5 / 20 / 6
 
 
 def _auto_strip_prefixes_in_dir(cid: str) -> None:
-    """去掉指定目录下文件夹/文件名的站点前缀（转存完成后自动执行）"""
+    """去掉指定目录下文件夹名的站点前缀（转存完成后自动执行，只改文件夹，不动文件）"""
     try:
         changed = strip_prefixes_recursive(cid)
     except Exception as e:
@@ -2483,7 +2483,7 @@ def media_organize():
 
 @app.route('/media/strip_prefix', methods=['POST'])
 def media_strip_prefix():
-    """去除文件名/文件夹名开头的站点前缀；apply=1 时真正调用115重命名"""
+    """去除文件夹名开头的站点前缀；apply=1 时真正调用115重命名"""
     try:
         data = request.get_json(force=True, silent=True) or {}
         items = data.get('items') or []
@@ -2491,6 +2491,8 @@ def media_strip_prefix():
 
         changed = []
         for it in items[:500]:
+            if it.get('kind', 'file') != 'dir':
+                continue  # 只处理文件夹，里面的文件不改名
             fid = str(it.get('fid') or '').strip()
             name = (it.get('name') or '').strip()
             if not fid or not name:
@@ -2499,7 +2501,7 @@ def media_strip_prefix():
             if new_name and new_name != name:
                 changed.append({
                     'fid': fid,
-                    'kind': it.get('kind', 'file'),
+                    'kind': 'dir',
                     'name': name,
                     'new_name': new_name,
                 })

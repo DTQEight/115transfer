@@ -106,22 +106,22 @@
                         <nav>
                             <ul class="pagination pagination-sm justify-content-end mb-0">
                                 <li class="page-item {{ 'disabled' if current_page == 0 or (all_page_nums and current_page == all_page_nums[0]) else '' }}">
-                                    <a class="page-link" href="{{ url_for('wishlist_page', page=all_page_nums[0] if all_page_nums else 1, q=keyword) }}">
+                                    <a class="page-link" href="{{ url_for('douban.wishlist_page', page=all_page_nums[0] if all_page_nums else 1, q=keyword) }}">
                                         <i class="bi bi-chevron-double-left"></i>
                                     </a>
                                 </li>
                                 <li class="page-item {{ 'disabled' if current_page == 0 or not all_page_nums or current_page == all_page_nums[0] else '' }}">
-                                    <a class="page-link" href="{{ url_for('wishlist_page', page=all_page_nums[all_page_nums.index(current_page)-1] if all_page_nums and current_page in all_page_nums and current_page != all_page_nums[0] else (all_page_nums[0] if all_page_nums else 1), q=keyword) }}">
+                                    <a class="page-link" href="{{ url_for('douban.wishlist_page', page=all_page_nums[all_page_nums.index(current_page)-1] if all_page_nums and current_page in all_page_nums and current_page != all_page_nums[0] else (all_page_nums[0] if all_page_nums else 1), q=keyword) }}">
                                         <i class="bi bi-chevron-left"></i>
                                     </a>
                                 </li>
                                 <li class="page-item {{ 'disabled' if current_page == 0 or not all_page_nums or current_page == all_page_nums[-1] else '' }}">
-                                    <a class="page-link" href="{{ url_for('wishlist_page', page=all_page_nums[all_page_nums.index(current_page)+1] if all_page_nums and current_page in all_page_nums and current_page != all_page_nums[-1] else (all_page_nums[-1] if all_page_nums else 1), q=keyword) }}">
+                                    <a class="page-link" href="{{ url_for('douban.wishlist_page', page=all_page_nums[all_page_nums.index(current_page)+1] if all_page_nums and current_page in all_page_nums and current_page != all_page_nums[-1] else (all_page_nums[-1] if all_page_nums else 1), q=keyword) }}">
                                         <i class="bi bi-chevron-right"></i>
                                     </a>
                                 </li>
                                 <li class="page-item {{ 'disabled' if current_page == 0 or (all_page_nums and current_page == all_page_nums[-1]) else '' }}">
-                                    <a class="page-link" href="{{ url_for('wishlist_page', page=all_page_nums[-1] if all_page_nums else 1, q=keyword) }}">
+                                    <a class="page-link" href="{{ url_for('douban.wishlist_page', page=all_page_nums[-1] if all_page_nums else 1, q=keyword) }}">
                                         <i class="bi bi-chevron-double-right"></i>
                                     </a>
                                 </li>

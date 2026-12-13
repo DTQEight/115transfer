@@ -22,6 +22,7 @@ COPY split_seeds.py .
 COPY transfer_history.py .
 COPY jellyfin.py .
 COPY media/ media/
+COPY static/ static/
 COPY templates/ templates/
 COPY VERSION .
 

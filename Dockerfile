@@ -21,6 +21,7 @@ COPY split_seeds.py .
 COPY transfer_history.py .
 COPY jellyfin.py .
 COPY emby.py .
+COPY guest_access.py .
 COPY moviepilot.py .
 COPY qbittorrent.py .
 COPY subscription.py .

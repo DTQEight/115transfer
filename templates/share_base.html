@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-bs-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script>
+        (function () {
+            try {
+                var t = localStorage.getItem('theme') === 'dark' ? 'dark' : 'light';
+                document.documentElement.setAttribute('data-bs-theme', t);
+                document.documentElement.style.backgroundColor = t === 'dark' ? '#1a1a2e' : '#f0f2f5';
+            } catch (e) { }
+        })();
+    </script>
+    <title>{% block title %}海报墙订阅{% endblock %}</title>
+    <link href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}?v={{ version }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='vendor/bootstrap-icons.css') }}?v={{ version }}" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v={{ version }}">
+    <style>
+        .share-navbar {
+            background: linear-gradient(135deg, #2b3038, #171a1f);
+        }
+        {% block extra_style %}{% endblock %}
+    </style>
+</head>
+<body>
+    <nav class="navbar share-navbar mb-4">
+        <div class="container">
+            <span class="navbar-brand text-white fw-bold mb-0">
+                <i class="bi bi-stars me-2"></i>115Transfer · 海报墙订阅
+            </span>
+            <form method="post" action="/share/logout" class="mb-0">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-sm btn-outline-light">
+                    <i class="bi bi-box-arrow-right me-1"></i>退出
+                </button>
+            </form>
+        </div>
+    </nav>
+
+    <div class="container pb-5">
+        {% block content %}{% endblock %}
+        <footer class="mt-5 text-center">
+            <p class="text-muted small"><i class="bi bi-tag me-1"></i>版本: {{ version }}</p>
+        </footer>
+    </div>
+
+    <div class="toast-container position-fixed bottom-0 end-0 p-3" id="toastContainer"></div>
+
+    <script src="{{ url_for('static', filename='vendor/bootstrap.bundle.min.js') }}?v={{ version }}"></script>
+    <script>
+        const CSRF_TOKEN = '{{ csrf_token() }}';
+
+        async function apiFetch(url, options = {}) {
+            const method = (options.method || 'GET').toUpperCase();
+            const isForm = method !== 'GET' && method !== 'HEAD';
+            const headers = options.headers || {};
+            headers['Accept'] = 'application/json';
+            if (isForm) {
+                headers['X-CSRFToken'] = CSRF_TOKEN;
+                if (!headers['Content-Type'] && typeof options.body === 'string') {
+                    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+                }
+            }
+            options.headers = headers;
+            options.credentials = 'same-origin';
+            options.cache = 'no-cache';
+            if (method === 'GET') {
+                url = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
+            }
+            const resp = await fetch(url, options);
+            if (resp.status === 401) {
+                window.location.href = '/share/login?next=' + encodeURIComponent(window.location.pathname);
+                throw new Error('请先登录');
+            }
+            return resp;
+        }
+
+        function showToast(message, type = 'success') {
+            const icons = { success: 'check-circle-fill', danger: 'exclamation-triangle-fill', info: 'info-circle-fill', warning: 'exclamation-triangle-fill' };
+            const bgClass = { success: 'bg-success', danger: 'bg-danger', info: 'bg-info', warning: 'bg-warning' };
+            const toastEl = document.createElement('div');
+            toastEl.className = `toast align-items-center text-white ${bgClass[type] || 'bg-info'} border-0`;
+            toastEl.setAttribute('role', 'alert');
+            toastEl.innerHTML = `
+                <div class="d-flex">
+                    <div class="toast-body"><i class="bi bi-${icons[type] || 'info-circle-fill'} me-2"></i><span class="toast-msg"></span></div>
+                    <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
+                </div>
+            `;
+            toastEl.querySelector('.toast-msg').textContent = message;
+            document.getElementById('toastContainer').appendChild(toastEl);
+            const toast = new bootstrap.Toast(toastEl, { delay: 3000 });
+            toast.show();
+            toastEl.addEventListener('hidden.bs.toast', () => toastEl.remove());
+        }
+
+        function escapeHtml(str) {
+            if (str === null || str === undefined) return '';
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+    </script>
+    <script>
+        {% block extra_script %}{% endblock %}
+    </script>
+</body>
+</html>

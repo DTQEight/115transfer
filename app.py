@@ -31,6 +31,8 @@ import wechat_work
 import douban
 import transfer_history
 import jellyfin
+import emby
+import guest_access
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -84,12 +86,30 @@ if not STRICT_PASSWORD:
 PUBLIC_PATHS: List[str] = [
     '/login',
     '/logout',
+    '/share/login',      # 好友分享访客登录
+    '/share/logout',     # 好友分享访客退出
     '/health',
     '/static/',
     '/wechat/callback',  # 企业微信回调
     '/wechat/proxy',     # 代理转发
     '/jellyfin/webhook', # Jellyfin Webhook 回调（用 token 鉴权）
 ]
+
+# 访客（好友分享）仅允许访问订阅海报墙相关的最小接口集合
+_GUEST_GET_EXACT = {
+    '/share/subscriptions',
+    '/subscriptions/overview',
+    '/subscriptions/tmdb/search',
+    '/poster',
+}
+_GUEST_GET_PREFIXES = (
+    '/subscriptions/discovery/poster/',
+    '/static/',
+)
+_GUEST_POST_EXACT = {
+    '/subscriptions/wall/subscribe',
+    '/subscriptions/manual/add',
+}
 
 # 不需要 CSRF 验证的接口（如企业微信回调）
 CSRF_EXEMPT_PATHS: List[str] = [
@@ -114,7 +134,7 @@ def _check_csrf() -> Optional[Tuple[Response, int]]:
     if any(request.path.startswith(p) for p in CSRF_EXEMPT_PATHS):
         return None
     # 登录接口放行（用户还未登录，没有 csrf_token）
-    if request.path == '/login':
+    if request.path in ('/login', '/share/login'):
         return None
 
     token: Optional[str] = request.form.get('csrf_token') or request.headers.get('X-CSRFToken')
@@ -125,18 +145,57 @@ def _check_csrf() -> Optional[Tuple[Response, int]]:
     return None
 
 
+def _guest_session_valid() -> bool:
+    """校验访客会话：分享必须启用，且密码/配置未变更"""
+    if session.get('guest_access') != 'share_subscriptions':
+        return False
+    try:
+        enabled, _ = guest_access.is_enabled()
+        if not enabled:
+            return False
+        sig = str(session.get('guest_pw_sig') or '')
+        return bool(sig) and hmac.compare_digest(sig, guest_access.session_signature())
+    except Exception:
+        return False
+
+
 def _require_login() -> Optional[Union[Response, Tuple[Response, int]]]:
-    """检查登录状态，未登录返回重定向或 401"""
-    if any(request.path.startswith(p) for p in PUBLIC_PATHS):
+    """检查登录状态，未登录返回重定向或 401；访客仅可访问订阅页最小接口"""
+    path = request.path
+    if any(path.startswith(p) for p in PUBLIC_PATHS):
         return None
+    if session.get('logged_in'):
+        return None
+
+    if session.get('guest_access'):
+        if not _guest_session_valid():
+            session.pop('guest_access', None)
+            session.pop('guest_pw_sig', None)
+        else:
+            if request.method == 'GET' and (
+                path in _GUEST_GET_EXACT or
+                any(path.startswith(p) for p in _GUEST_GET_PREFIXES)
+            ):
+                return None
+            if request.method == 'POST' and path in _GUEST_POST_EXACT:
+                return None
+            # 访客越权访问：接口返回 403，页面跳回分享订阅页
+            if request.method == 'POST' or path.startswith('/api/') or \
+               path.startswith('/subscriptions/') or request.is_json or \
+               request.headers.get('X-Requested-With') == 'XMLHttpRequest' or \
+               request.headers.get('Accept') == 'application/json':
+                return jsonify({'success': False, 'message': '无权访问该功能'}), 403
+            return redirect('/share/subscriptions')
+
+    # 未登录（普通访客或分享未启用）
     if not session.get('logged_in'):
-        # POST 请求一律返回 JSON（前端 apiFetch 都是 POST）
-        if request.method == 'POST' or \
-           request.path.startswith('/api/') or request.is_json or \
+        if request.method == 'POST' or path.startswith('/api/') or request.is_json or \
            request.headers.get('X-Requested-With') == 'XMLHttpRequest' or \
            request.headers.get('Accept') == 'application/json':
             return jsonify({'success': False, 'message': '请先登录'}), 401
-        return redirect(url_for('login', next=request.path))
+        if path.startswith('/share'):
+            return redirect(url_for('share_login', next=path))
+        return redirect(url_for('login', next=path))
     return None
 
 
@@ -256,6 +315,50 @@ def login() -> Union[str, Response]:
 def logout() -> Response:
     session.clear()
     return redirect(url_for('login'))
+
+
+@app.route('/share/login', methods=['GET', 'POST'])
+def share_login() -> Union[str, Response]:
+    """好友分享访客登录：独立访客密码，只授予订阅海报墙访客权限"""
+    enabled, stored = guest_access.is_enabled()
+    if not enabled:
+        return render_template('share_login.html', error='好友分享访问未开启',
+                               version=VERSION, disabled=True), 403
+    if _guest_session_valid():
+        return redirect('/share/subscriptions')
+
+    error: Optional[str] = None
+    if request.method == 'POST':
+        client_ip: str = _get_client_ip()
+        allowed, remaining = _check_login_rate_limit(client_ip)
+        if not allowed:
+            return render_template('share_login.html', error=f'登录尝试过多，请 {remaining} 秒后重试',
+                                   version=VERSION), 429
+        password: str = request.form.get('password', '')
+        if guest_access.verify_password(password, stored):
+            _clear_login_attempts(client_ip)
+            session.clear()
+            session['guest_access'] = 'share_subscriptions'
+            session['guest_pw_sig'] = guest_access.session_signature()
+            session.permanent = True
+            _get_csrf_token()
+            next_url = request.args.get('next') or '/share/subscriptions'
+            if not next_url.startswith('/share'):
+                next_url = '/share/subscriptions'
+            return redirect(next_url)
+        _record_login_failure(client_ip)
+        error = '访客密码错误'
+        logger.warning(f'[分享登录] 访客密码错误 IP={client_ip} 剩余尝试={remaining - 1}')
+    return render_template('share_login.html', error=error, version=VERSION)
+
+
+@app.route('/share/logout', methods=['POST'])
+def share_logout() -> Response:
+    session.pop('guest_access', None)
+    session.pop('guest_pw_sig', None)
+    if not session.get('logged_in'):
+        session.clear()
+    return redirect(url_for('share_login'))
 
 
 @app.route('/health')

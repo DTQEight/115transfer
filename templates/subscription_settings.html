@@ -274,6 +274,37 @@
 </div>
 
 <div class="card mb-3">
+    <div class="card-header"><i class="bi bi-people me-2"></i>好友分享访问</div>
+    <div class="card-body">
+        <div class="alert alert-info small mb-3">
+            开启后，好友通过分享链接输入独立访客密码，只能访问海报墙订阅页：可浏览海报墙、搜索 TMDB、点击 ♥ 订阅；不能删除订阅、使用 PT 搜索或进入管理设置。好友订阅会保存在当前订阅列表中。
+        </div>
+        <div class="row g-3 align-items-end">
+            <div class="col-12 col-md-3">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="cfgGuestEnabled">
+                    <label class="form-check-label small" for="cfgGuestEnabled">启用好友分享访问</label>
+                </div>
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label small">访客密码</label>
+                <input type="password" class="form-control form-control-sm" id="cfgGuestPassword" placeholder="设置/修改密码，至少 6 位；留空保持不变" autocomplete="new-password">
+                <div class="form-text" id="cfgGuestPwdHint">尚未设置访客密码</div>
+            </div>
+            <div class="col-12 col-md-5">
+                <label class="form-label small">分享链接</label>
+                <div class="input-group input-group-sm">
+                    <input type="text" class="form-control form-control-sm" id="cfgGuestUrl" readonly>
+                    <button class="btn btn-outline-secondary btn-sm" type="button" onclick="copyGuestShareUrl()" title="复制链接"><i class="bi bi-clipboard"></i></button>
+                    <button class="btn btn-primary btn-sm" type="button" onclick="saveGuestConfig()"><i class="bi bi-save me-1"></i>保存分享设置</button>
+                </div>
+                <div class="form-text">修改密码或重新保存后，已登录的好友会话会立即失效</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
     <div class="card-header"><i class="bi bi-list-check me-2"></i>订阅列表</div>
     <div class="card-body p-0">
         <div class="table-responsive">
@@ -767,7 +798,56 @@
 
     async function refreshAll() {
         await loadSubConfig();
+        await loadGuestConfig();
         await loadOverview();
+    }
+
+    // ==================== 好友分享访问设置 ====================
+    async function loadGuestConfig() {
+        try {
+            const resp = await apiFetch('/subscriptions/guest_config');
+            const r = await resp.json();
+            if (!r.success) return;
+            document.getElementById('cfgGuestEnabled').checked = !!r.enabled;
+            document.getElementById('cfgGuestUrl').value = r.share_url || (window.location.origin + '/share/login');
+            document.getElementById('cfgGuestPwdHint').textContent = r.password_set ? '已设置访客密码（留空保持现有密码）' : '尚未设置访客密码';
+            document.getElementById('cfgGuestPassword').value = '';
+        } catch (e) {
+            // 静默失败
+        }
+    }
+
+    async function saveGuestConfig() {
+        const enabled = document.getElementById('cfgGuestEnabled').checked;
+        const pwd = document.getElementById('cfgGuestPassword').value;
+        const params = new URLSearchParams();
+        params.set('guest_enabled', enabled ? '1' : '0');
+        if (pwd) params.set('guest_password', pwd);
+        try {
+            const resp = await apiFetch('/subscriptions/guest_config', { method: 'POST', body: params.toString() });
+            const r = await resp.json();
+            showToast(r.message || (r.success ? '分享设置已保存' : '保存失败'), r.success ? 'success' : 'danger');
+            if (r.success) {
+                await loadGuestConfig();
+                if (r.enabled && r.password_set) {
+                    // 密码留空且已设置时不会有密码变更提示
+                }
+            }
+        } catch (e) {
+            showToast('保存失败: ' + e.message, 'danger');
+        }
+    }
+
+    function copyGuestShareUrl() {
+        const el = document.getElementById('cfgGuestUrl');
+        const url = (el.value || '').trim();
+        if (!url) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(url).then(() => showToast('分享链接已复制', 'success')).catch(() => {});
+        } else {
+            el.select();
+            try { document.execCommand('copy'); showToast('分享链接已复制', 'success'); } catch (e) {}
+        }
     }
 
     // ==================== 115 订阅保存目录选择 ====================

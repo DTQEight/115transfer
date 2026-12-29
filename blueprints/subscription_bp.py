@@ -1,12 +1,15 @@
 """Emby 订阅域：占位发现库配置、同步、收藏订阅处理、订阅管理页。"""
 import os
 import re
+import threading
+import time
 from typing import List, Optional, Tuple, Union
 
 from apscheduler.triggers.interval import IntervalTrigger
-from flask import Blueprint, Response, abort, jsonify, render_template, request, send_file
+from flask import Blueprint, Response, abort, jsonify, redirect, render_template, request, send_file, session
 
 import emby
+import guest_access
 import moviepilot
 import qbittorrent
 import subscription
@@ -65,9 +68,45 @@ def _sub_rule_keywords(name: str, max_items: int = 30, max_len: int = 50) -> Lis
     return out
 
 
+def _is_guest() -> bool:
+    return (not session.get('logged_in')) and session.get('guest_access') == 'share_subscriptions'
+
+
+_guest_rate_lock = threading.Lock()
+_guest_rate_events: dict = {}
+
+
+def _guest_rate_allowed(action: str, limit: int, window: int = 60) -> bool:
+    """访客操作简单限流（每 IP 每窗口最多 limit 次）"""
+    xff = request.headers.get('X-Forwarded-For', '')
+    ip = xff.split(',')[0].strip() if xff else (request.remote_addr or 'unknown')
+    key = f'{action}:{ip}'
+    now = time.time()
+    with _guest_rate_lock:
+        arr = [t for t in _guest_rate_events.get(key, []) if now - t < window]
+        if len(arr) >= limit:
+            _guest_rate_events[key] = arr
+            return False
+        arr.append(now)
+        _guest_rate_events[key] = arr
+        return True
+
+
 @bp.route('/subscriptions')
 def subscriptions_page():
-    return render_template('subscriptions.html', version=VERSION)
+    return render_template('subscriptions.html', version=VERSION,
+                           layout_template='base.html', guest_mode=False)
+
+
+@bp.route('/share/subscriptions')
+def share_subscriptions_page():
+    """好友分享订阅页：仅访客会话可访问"""
+    if session.get('logged_in'):
+        return redirect('/subscriptions')
+    if not _is_guest():
+        return redirect('/share/login?next=/share/subscriptions')
+    return render_template('subscriptions.html', version=VERSION,
+                           layout_template='share_base.html', guest_mode=True)
 
 
 @bp.route('/subscriptions/settings')
@@ -89,6 +128,8 @@ def subscription_discovery_poster(tmdb_id: int):
 @bp.route('/subscriptions/wall/subscribe', methods=['POST'])
 def subscription_wall_subscribe():
     """海报墙点击 ♥ 直接创建订阅"""
+    if _is_guest() and not _guest_rate_allowed('guest_subscribe', 15, 60):
+        return jsonify({'success': False, 'message': '操作过于频繁，请稍后再试'}), 429
     if not emby.is_configured():
         return jsonify({'success': False, 'message': '请先在设置页完成 Emby 配置'}), 400
     try:
@@ -408,6 +449,31 @@ def subscription_overview():
     data = subscription.get_overview()
     for d in (data.get('discovery_items') or []):
         d['poster_url'] = f"/subscriptions/discovery/poster/{d.get('tmdb_id')}"
+    if _is_guest():
+        # 访客脱敏：不返回磁力哈希、115 目录、qB 状态、Emby 信息、错误详情等
+        guest_subs = [{
+            'id': s.get('id'),
+            'tmdb_id': s.get('tmdb_id'),
+            'status': s.get('status'),
+        } for s in (data.get('subscriptions') or [])]
+        guest_disc = []
+        for d in (data.get('discovery_items') or []):
+            guest_disc.append({
+                'tmdb_id': d.get('tmdb_id'),
+                'title': d.get('title'),
+                'original_title': d.get('original_title'),
+                'year': d.get('year'),
+                'status': d.get('status'),
+                'poster_url': d.get('poster_url'),
+            })
+        counts = ((data.get('stats') or {}).get('subscriptions') or {})
+        return jsonify({
+            'success': True,
+            'emby_configured': True,
+            'subscriptions': guest_subs,
+            'discovery_items': guest_disc,
+            'stats': {'subscriptions': {'completed': counts.get('completed', 0)}},
+        })
     _enrich_qb_status(data)
     return jsonify({
         'success': True,
@@ -419,6 +485,8 @@ def subscription_overview():
 @bp.route('/subscriptions/tmdb/search', methods=['GET'])
 def subscription_tmdb_search():
     """手动搜索 TMDB 电影（老电影/冷门片）"""
+    if _is_guest() and not _guest_rate_allowed('guest_tmdb_search', 30, 60):
+        return jsonify({'success': False, 'message': '搜索过于频繁，请稍后再试'}), 429
     if not emby.is_configured():
         return jsonify({'success': False, 'message': '请先完成 Emby 配置'})
     query = (request.args.get('query') or '').strip()
@@ -442,6 +510,8 @@ def subscription_tmdb_search():
 @bp.route('/subscriptions/manual/add', methods=['POST'])
 def subscription_manual_add():
     """把手动搜索到的影片加入占位发现库，或直接创建订阅"""
+    if _is_guest() and not _guest_rate_allowed('guest_subscribe', 15, 60):
+        return jsonify({'success': False, 'message': '操作过于频繁，请稍后再试'}), 429
     if not emby.is_configured():
         return jsonify({'success': False, 'message': '请先完成 Emby 配置'}), 400
     try:
@@ -449,10 +519,39 @@ def subscription_manual_add():
     except (TypeError, ValueError):
         return jsonify({'success': False, 'message': '无效的 TMDB ID'}), 400
     mode = (request.form.get('mode') or 'discover').strip().lower()
-    subscribe = (mode == 'subscribe')
+    # 访客只能直接订阅，不能仅加入待订阅库
+    subscribe = True if _is_guest() else (mode == 'subscribe')
     result = subscription.add_manual_movie(tmdb_id, subscribe=subscribe)
     status = 200 if result.get('success') else 400
     return jsonify(result), status
+
+
+@bp.route('/subscriptions/guest_config', methods=['GET'])
+def subscription_guest_get_config():
+    info = guest_access.get_config()
+    return jsonify({
+        'success': True,
+        **info,
+        'share_url': request.host_url.rstrip('/') + '/share/login',
+    })
+
+
+@bp.route('/subscriptions/guest_config', methods=['POST'])
+def subscription_guest_set_config():
+    enabled = _sub_form_bool('guest_enabled', False)
+    password = (request.form.get('guest_password') or '').strip()
+    ok, msg = guest_access.set_config(enabled, password if password else None)
+    if not ok:
+        return jsonify({'success': False, 'message': msg}), 400
+    info = guest_access.get_config()
+    logger.info(f'[分享访问] 好友分享访问已{"启用" if info["enabled"] else "关闭"}'
+                + ('，访客密码已更新' if password else ''))
+    return jsonify({
+        'success': True,
+        'message': '分享设置已保存',
+        **info,
+        'share_url': request.host_url.rstrip('/') + '/share/login',
+    })
 
 
 @bp.route('/subscriptions/<int:sub_id>/cancel', methods=['POST'])

@@ -71,6 +71,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'favorite_poll_minutes': 2,
     'process_interval_minutes': 5,
     'release_grace_days': 7,
+    # 好友分享访问（独立访客密码，仅可访问海报墙订阅页）
+    'guest_enabled': False,
+    'guest_password_hash': '',
+    'guest_session_nonce': '',
 }
 
 

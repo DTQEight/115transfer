@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends layout_template %}
 
 {% block title %}海报墙订阅 - 115Transfer{% endblock %}
 
@@ -136,18 +136,23 @@
             <input type="search" class="form-control" id="wallSearchInput" placeholder="搜索全部电影（TMDB），回车确认" autocomplete="off" oninput="if(!this.value.trim() && _searchMode){exitSearchMode();}" onkeydown="if(event.key==='Enter'){globalSearch();}">
             <button class="btn btn-primary" type="button" onclick="globalSearch()"><i class="bi bi-search me-1"></i>搜索</button>
         </div>
+        {% if not guest_mode %}
         <button class="btn btn-outline-primary btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#ptSearchCard" title="PT 站点搜索">
             <i class="bi bi-globe2 me-1"></i>PT 搜索
         </button>
+        {% endif %}
         <button class="btn btn-outline-secondary btn-sm" type="button" onclick="loadWall()" title="刷新">
             <i class="bi bi-arrow-clockwise"></i>
         </button>
+        {% if not guest_mode %}
         <a class="btn btn-outline-secondary btn-sm" href="/subscriptions/settings" title="订阅设置">
             <i class="bi bi-gear"></i>
         </a>
+        {% endif %}
     </div>
 </div>
 
+{% if not guest_mode %}
 <div class="collapse mb-3" id="ptSearchCard">
     <div class="card">
         <div class="card-body">
@@ -160,6 +165,7 @@
         </div>
     </div>
 </div>
+{% endif %}
 
 <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" id="wallFilterRow">
     <div class="btn-group btn-group-sm" role="group">
@@ -190,6 +196,7 @@
 {% endblock %}
 
 {% block extra_script %}
+    const IS_GUEST = {{ 'true' if guest_mode else 'false' }};
     var _wallFilter = 'all';
     var _wallItems = [];
     var _wallSubMap = {};
@@ -291,14 +298,19 @@
     function subCardState(sub) {
         const out = { label: '', cls: '', heart: '', detail: '', progressHtml: '' };
         if (!sub) return out;
+        const subHeart = IS_GUEST
+            ? '<span class="wall-heart active disabled" title="已订阅"><i class="bi bi-heart-fill"></i></span>'
+            : '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
         if (sub.status === 'pending') {
             out.label = '搜索中'; out.cls = 'st-sub';
-            out.heart = '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
+            out.heart = subHeart;
         } else if (sub.status === 'waiting_release') {
             out.label = '待上映'; out.cls = 'st-wait';
-            out.heart = '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
+            out.heart = subHeart;
         } else if (sub.status === 'transferred') {
-            if (sub.candidate_source === 'mp') {
+            if (IS_GUEST) {
+                out.label = '已提交，等待入库'; out.cls = 'st-sub';
+            } else if (sub.candidate_source === 'mp') {
                 const qi = qbCardInfo(sub);
                 out.label = qi.label; out.cls = qi.cls;
                 if (qi.detail) out.detail = qi.detail;
@@ -308,7 +320,7 @@
             } else {
                 out.label = '已转存 115'; out.cls = 'st-sub';
             }
-            out.heart = '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
+            out.heart = subHeart;
         } else if (sub.status === 'completed') {
             out.label = '已完成'; out.cls = 'st-done';
             out.heart = '<span class="wall-heart disabled" title="已入库"><i class="bi bi-check-lg"></i></span>';
@@ -388,7 +400,9 @@
             grid.innerHTML = '';
             empty.style.display = '';
             document.getElementById('wallEmptyText').textContent =
-                _wallItems.length ? '当前筛选下没有影片' : '暂无未入库影片，可在顶部搜索全部电影直接订阅，或到设置页同步占位库';
+                _wallItems.length ? '当前筛选下没有影片'
+                    : (IS_GUEST ? '暂无未入库影片，可在顶部搜索全部电影直接订阅'
+                                : '暂无未入库影片，可在顶部搜索全部电影直接订阅，或到设置页同步占位库');
             return;
         }
         empty.style.display = 'none';
@@ -522,7 +536,9 @@
 
             const alertEl = document.getElementById('wallConfigAlert');
             if (!r.emby_configured) {
-                alertEl.innerHTML = '<span class="text-danger">Emby 尚未配置，<a href="/subscriptions/settings">去设置</a></span>';
+                alertEl.innerHTML = IS_GUEST
+                    ? '<span class="text-danger">订阅服务暂不可用</span>'
+                    : '<span class="text-danger">Emby 尚未配置，<a href="/subscriptions/settings">去设置</a></span>';
             } else {
                 alertEl.innerHTML = '';
             }
@@ -592,6 +608,7 @@
     }
 
     async function unsubscribeWall(subId) {
+        if (IS_GUEST) { showToast('访客不能删除订阅', 'warning'); return; }
         if (!confirm('删除这部影片的订阅？删除后将恢复为未订阅状态。')) return;
         try {
             const resp = await apiFetch('/subscriptions/' + subId + '/cancel', { method: 'POST' });

@@ -23,6 +23,7 @@ COPY transfer_history.py .
 COPY jellyfin.py .
 COPY emby.py .
 COPY moviepilot.py .
+COPY qbittorrent.py .
 COPY subscription.py .
 COPY media/ media/
 COPY static/ static/

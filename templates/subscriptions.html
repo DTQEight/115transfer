@@ -173,6 +173,30 @@
                         </div>
                     </div>
 
+                    <div class="col-12">
+                        <div class="row g-2 align-items-end">
+                            <div class="col-12 col-md-4">
+                                <label class="form-label small">qBittorrent 地址（PT 种子直接下载到 qB）</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbUrl" placeholder="如 http://192.168.31.52:8091">
+                            </div>
+                            <div class="col-12 col-md-4">
+                                <label class="form-label small">qBittorrent API Key</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbKey" placeholder="qB 设置 → WebUI → API 密钥，已保存时显示掩码" autocomplete="off">
+                            </div>
+                            <div class="col-12 col-md-2">
+                                <label class="form-label small">qB 下载保存目录</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbSavePath" value="/HDD4/Download">
+                            </div>
+                            <div class="col-12 col-md-2">
+                                <label class="form-label small">qB 标签</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbTags" value="订阅">
+                            </div>
+                            <div class="col-12">
+                                <div class="form-text">MoviePilot PT 来源命中后会直接提交种子到 qBittorrent 下载；保存目录需在 MoviePilot 下载目录监控范围内（如电影目录 /HDD4/Download），下载完成后由 MoviePilot 自动整理入库，Emby 看到正片后订阅完成。其他来源（本地库/2bt0/Grab4K）仍走 115 离线下载。</div>
+                            </div>
+                        </div>
+                    </div>
+
                     <div class="col-12 col-md-4">
                         <label class="form-label small">115 订阅保存目录名</label>
                         <input type="text" class="form-control form-control-sm" id="cfgSaveDir" value="订阅待整理">
@@ -186,7 +210,7 @@
                     <div class="col-12 col-md-4 d-flex align-items-end">
                         <div class="form-check">
                             <input class="form-check-input" type="checkbox" id="cfgAutoTransfer" checked>
-                            <label class="form-check-label small" for="cfgAutoTransfer">命中后自动添加 115 离线下载</label>
+                            <label class="form-check-label small" for="cfgAutoTransfer">命中后自动下载/转存（PT 走 qB，其余走 115 离线）</label>
                         </div>
                     </div>
 
@@ -383,6 +407,10 @@
             document.getElementById('cfgMpProxy').value = r.mp_proxy_url || '';
             document.getElementById('cfgMpTimeout').value = r.mp_timeout || 120;
             document.getElementById('cfgMpEnabled').checked = !!r.mp_enabled;
+            document.getElementById('cfgQbUrl').value = r.qb_url || '';
+            document.getElementById('cfgQbKey').value = r.qb_api_key_masked || '';
+            document.getElementById('cfgQbSavePath').value = r.qb_save_path || '/HDD4/Download';
+            document.getElementById('cfgQbTags').value = r.qb_tags || '订阅';
             const lists = new Set(r.lists || []);
             document.querySelectorAll('.sub-list-cb').forEach(cb => { cb.checked = lists.size ? lists.has(cb.value) : true; });
             const sources = new Set(r.search_sources || []);
@@ -460,6 +488,10 @@
         params.set('mp_proxy_url', document.getElementById('cfgMpProxy').value.trim());
         params.set('mp_timeout', document.getElementById('cfgMpTimeout').value.trim());
         params.set('mp_enabled', document.getElementById('cfgMpEnabled').checked ? '1' : '0');
+        params.set('qb_url', document.getElementById('cfgQbUrl').value.trim());
+        params.set('qb_api_key', document.getElementById('cfgQbKey').value.trim());
+        params.set('qb_save_path', document.getElementById('cfgQbSavePath').value.trim());
+        params.set('qb_tags', document.getElementById('cfgQbTags').value.trim());
         // 按界面顺序固定清晰度优先级
         const resOrder = ['2160p', '1080p', '720p', '480p'];
         const checkedRes = new Set(Array.from(document.querySelectorAll('.sub-res-cb:checked')).map(cb => cb.value));

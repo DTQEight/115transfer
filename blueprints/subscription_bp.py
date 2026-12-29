@@ -6,6 +6,7 @@ from flask import Blueprint, Response, jsonify, render_template, request
 
 import emby
 import moviepilot
+import qbittorrent
 import subscription
 from core import *
 
@@ -56,6 +57,8 @@ def subscription_get_config():
         pass
     mp_cfg = moviepilot.get_config()
     mp_token = moviepilot.get_api_token(mp_cfg)
+    qb_cfg = qbittorrent.get_config()
+    qb_key = qbittorrent.get_api_key(qb_cfg)
     return jsonify({
         'success': True,
         'base_url': cfg.get('base_url', ''),
@@ -69,6 +72,11 @@ def subscription_get_config():
         'mp_enabled': bool(mp_cfg.get('enabled')),
         'mp_proxy_url': mp_cfg.get('proxy_url', ''),
         'mp_timeout': mp_cfg.get('timeout', 120),
+        'qb_url': qb_cfg.get('url', ''),
+        'qb_api_key_masked': ('****' + qb_key[-4:]) if qb_key else '',
+        'qb_has_api_key': bool(qb_key),
+        'qb_save_path': qb_cfg.get('save_path', '/HDD4/Download'),
+        'qb_tags': qb_cfg.get('tags', '订阅'),
         'discover_library_name': cfg.get('discover_library_name', '待订阅'),
         'discover_library_id': cfg.get('discover_library_id', ''),
         'real_library_ids': cfg.get('real_library_ids', []),
@@ -157,6 +165,32 @@ def subscription_set_config():
             return jsonify({'success': False, 'message': f'MoviePilot 连接测试失败: {mp_test_msg}'})
         mp_msg = f'；{mp_test_msg}'
 
+    # qBittorrent 配置（MoviePilot PT 搜索结果直接交给 qB 下载）
+    qb_url = (request.form.get('qb_url') or '').strip().rstrip('/')
+    qb_key_input = (request.form.get('qb_api_key') or '').strip()
+    qb_key_unchanged = (not qb_key_input) or qb_key_input.startswith('****')
+    qb_save_path = (request.form.get('qb_save_path') or '/HDD4/Download').strip() or '/HDD4/Download'
+    qb_tags = (request.form.get('qb_tags') or '订阅').strip() or '订阅'
+    qb_key_for_test = (qbittorrent.get_api_key(qbittorrent.get_config())
+                       if qb_key_unchanged else qb_key_input)
+    qb_msg = ''
+    if mp_enabled and (not qb_url or not qb_key_for_test):
+        return jsonify({'success': False, 'message': '启用 MoviePilot PT 搜索需要填写 qBittorrent 地址和 API Key'})
+    if qb_url and qb_key_for_test:
+        qb_ok, qb_test_msg = qbittorrent.test_connection(qb_url, qb_key_for_test)
+        if not qb_ok:
+            return jsonify({'success': False, 'message': f'qBittorrent 连接测试失败: {qb_test_msg}'})
+        qb_msg = f'；{qb_test_msg}'
+
+    def _update_qb(qcfg):
+        qcfg['url'] = qb_url
+        if not qb_key_unchanged:
+            qcfg['api_key'] = qbittorrent.encrypt_api_key(qb_key_input)
+        qcfg['save_path'] = qb_save_path
+        qcfg['tags'] = qb_tags
+
+    qbittorrent.update_config(_update_qb)
+
     def _update_mp(mcfg):
         mcfg['base_url'] = mp_base_url
         if not mp_token_unchanged:
@@ -202,7 +236,7 @@ def subscription_set_config():
             note = f'；已定位媒体库「{discover_library_name}」'
         else:
             note = f'；注意：{lib_err}'
-    return jsonify({'success': True, 'message': f'配置保存成功。{test_msg}{note}{mp_msg}'})
+    return jsonify({'success': True, 'message': f'配置保存成功。{test_msg}{note}{mp_msg}{qb_msg}'})
 
 
 @bp.route('/subscriptions/emby/libraries', methods=['GET'])

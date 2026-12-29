@@ -275,16 +275,11 @@ def build_magnet(infohash: str, title: str = '', trackers: Optional[List[str]] =
     return '&'.join(parts)
 
 
-def resolve_magnet(candidate: Dict[str, Any], config: Optional[Dict[str, Any]] = None) -> str:
-    """拉取 PT 种子下载链接并转为磁力链接；失败返回空字符串"""
-    existing = str(candidate.get('magnet') or '').strip()
-    if existing:
-        return existing
+def fetch_torrent_bytes(candidate: Dict[str, Any], config: Optional[Dict[str, Any]] = None) -> bytes:
+    """按站点 Cookie/UA/代理拉取 .torrent 文件原始字节；失败返回空 bytes"""
     enclosure = str(candidate.get('enclosure') or '').strip()
     if not enclosure:
-        return ''
-    if enclosure.startswith('magnet:'):
-        return enclosure
+        return b''
     cfg = config if config is not None else get_config()
     headers = {
         'User-Agent': str(candidate.get('site_ua') or '').strip()
@@ -313,24 +308,49 @@ def resolve_magnet(candidate: Dict[str, Any], config: Optional[Dict[str, Any]] =
         resp = s.get(enclosure, headers=headers, timeout=30, proxies=proxies, allow_redirects=True)
     except requests.Timeout:
         logger.warning(f'[MoviePilot] 拉取种子超时: site={candidate.get("site_name") or ""}')
-        return ''
+        return b''
     except Exception as e:
         logger.warning(f'[MoviePilot] 拉取种子失败: site={candidate.get("site_name") or ""} {e}')
-        return ''
+        return b''
     finally:
         s.close()
     if resp.status_code != 200:
         logger.warning(f'[MoviePilot] 拉取种子失败: site={candidate.get("site_name") or ""} 状态码 {resp.status_code}')
-        return ''
+        return b''
     content = resp.content or b''
     if not content:
         logger.warning(f'[MoviePilot] 拉取种子为空: site={candidate.get("site_name") or ""}')
-        return ''
+        return b''
+    return content
+
+
+def prepare_torrent(candidate: Dict[str, Any], config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    拉取 PT 种子并解析 infohash/tracker，供 qBittorrent 添加。
+    返回 {'bytes','infohash','trackers','magnet'}，失败返回 {}。
+    magnet 仅用于记录展示，不用于 115 转存。
+    """
+    content = fetch_torrent_bytes(candidate, config)
+    if not content:
+        return {}
     try:
         infohash, trackers = _torrent_infohash_and_trackers(content)
     except Exception as e:
         logger.warning(f'[MoviePilot] 解析种子失败: site={candidate.get("site_name") or ""} {e}')
-        return ''
+        return {}
     magnet = build_magnet(infohash, str(candidate.get('title') or ''), trackers)
-    logger.info(f'[MoviePilot] 种子转磁力成功: site={candidate.get("site_name") or ""} infohash={infohash} trackers={min(len(trackers), 12)}')
-    return magnet
+    logger.info(f'[MoviePilot] 种子解析成功: site={candidate.get("site_name") or ""} '
+                f'infohash={infohash} trackers={min(len(trackers), 12)}')
+    return {'bytes': content, 'infohash': infohash, 'trackers': trackers, 'magnet': magnet}
+
+
+def resolve_magnet(candidate: Dict[str, Any], config: Optional[Dict[str, Any]] = None) -> str:
+    """兼容旧调用：返回记录用磁力链接（PT 下载实际走 qBittorrent）"""
+    existing = str(candidate.get('magnet') or '').strip()
+    if existing:
+        return existing
+    enclosure = str(candidate.get('enclosure') or '').strip()
+    if enclosure.startswith('magnet:'):
+        return enclosure
+    prepared = prepare_torrent(candidate, config)
+    return str(prepared.get('magnet') or '')

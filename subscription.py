@@ -925,7 +925,11 @@ def _search_one_source(source: str, keyword: str) -> List[Dict[str, Any]]:
                     })
         elif source == 'mp':
             import moviepilot
+            import qbittorrent
             if not moviepilot.is_configured():
+                return []
+            if not qbittorrent.is_configured():
+                logger.warning('[订阅搜索] MoviePilot PT 来源需要先配置 qBittorrent，本次跳过')
                 return []
             for ti in moviepilot.search_title(keyword, mtype='movie', page=1):
                 title = str(ti.get('title') or '').strip()
@@ -1042,20 +1046,23 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
     scored.sort(key=lambda x: x[0], reverse=True)
     import moviepilot
     for score, cand in scored:
+        if cand.get('source') == 'mp':
+            try:
+                prepared = moviepilot.prepare_torrent(cand)
+            except Exception as e:
+                logger.warning(f'[订阅搜索] PT 种子获取失败: {e}')
+                prepared = {}
+            if prepared:
+                cand['torrent_bytes'] = prepared['bytes']
+                cand['infohash'] = prepared['infohash']
+                cand['magnet'] = prepared['magnet']
+                cand['_score'] = score
+                return cand, len(uniq), ''
+            continue
         if cand.get('magnet'):
             cand['_score'] = score
             return cand, len(uniq), ''
-        if cand.get('needs_magnet'):
-            try:
-                magnet = moviepilot.resolve_magnet(cand)
-            except Exception as e:
-                logger.warning(f'[订阅搜索] PT 种子转磁力失败: {e}')
-                magnet = ''
-            if magnet:
-                cand['magnet'] = magnet
-                cand['_score'] = score
-                return cand, len(uniq), ''
-    return None, len(uniq), '匹配到 PT 资源但种子转磁力失败'
+    return None, len(uniq), '匹配到 PT 资源但种子文件获取失败'
 
 
 def _get_save_dir(cfg: Dict[str, Any]) -> Optional[str]:
@@ -1207,19 +1214,32 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 failed += 1
                 continue
 
-            save_path_id = _get_save_dir(cfg)
-            ok, msg = cloud115.add_offline_task(best['magnet'], save_path_id=save_path_id)
+            is_mp = (best.get('source') == 'mp')
+            save_path_id = None
+            if is_mp:
+                import qbittorrent
+                qb_cfg = qbittorrent.get_config()
+                ok, msg = qbittorrent.add_torrent_bytes(
+                    best.get('torrent_bytes') or b'',
+                    infohash=str(best.get('infohash') or ''),
+                    filename=(str(best.get('infohash') or 'subscription') + '.torrent'),
+                )
+                via_desc = f'qBittorrent 下载（目录 {qb_cfg.get("save_path") or ""}）'
+            else:
+                save_path_id = _get_save_dir(cfg)
+                ok, msg = cloud115.add_offline_task(best['magnet'], save_path_id=save_path_id)
+                via_desc = '115 离线下载'
             if ok:
-                magnet_hash = _extract_infohash(best['magnet'])
+                magnet_hash = best.get('infohash') or _extract_infohash(best['magnet'])
                 conn.execute(
                     "UPDATE subscriptions SET status='transferred', magnet=?, magnet_hash=?, "
                     "candidate_title=?, candidate_source=?, save_path_id=?, last_error='', updated_at=? WHERE id=?",
-                    (best['magnet'], magnet_hash, best.get('title') or '', best.get('source') or '',
+                    (best.get('magnet') or '', magnet_hash, best.get('title') or '', best.get('source') or '',
                      str(save_path_id or ''), now_str, sub_id),
                 )
                 _add_event(conn, sub_id, tid, 'transferred',
                            f'「{sub["title"]}」命中资源「{best.get("title")}」'
-                           f'（来源:{best.get("source")}），已添加到 115 离线下载')
+                           f'（来源:{best.get("source")}），已添加到 {via_desc}')
                 try:
                     import transfer_history
                     transfer_history.add_record(

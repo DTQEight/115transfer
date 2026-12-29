@@ -1834,6 +1834,21 @@ def get_local_thread_magnets(tid: str) -> List[Dict[str, Any]]:
     return magnets if isinstance(magnets, list) else []
 
 
+_LOCAL_SEARCH_STRIP_CHARS = (
+    ' ', '.', ':', '：', '-', '_', '·', '[', ']', '(', ')',
+    '【', '】', '「', '」', '『', '』', '《', '》', '+', '@',
+    ',', '，', '!', '！', '?', '？', '/', '／', '\\', '"', "'",
+    '“', '”', '‘', '’',
+)
+
+
+def _local_search_norm_expr(col: str = 'title') -> str:
+    expr = col
+    for _ in _LOCAL_SEARCH_STRIP_CHARS:
+        expr = f"REPLACE({expr}, ?, '')"
+    return expr
+
+
 def search_local_magnets(keyword: str, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
     """从本地数据库搜索帖子，返回与 baidu_forum.search 兼容的结构并附带磁力链接
 
@@ -1868,18 +1883,44 @@ def search_local_magnets(keyword: str, page: int = 1, page_size: int = 20) -> Di
             (f'%{keyword}%',)
         )
         total_count = cur.fetchone()['c']
+        rows: List[Dict[str, Any]] = []
 
-        # 查询当前页结果（仅有种帖子）
-        cur = conn.execute(
-            f'''SELECT tid, title, fid, forum_name, author, post_date,
-                       seed_count, magnet_links
-                FROM threads
-                WHERE title LIKE ? AND {magnet_filter}
-                ORDER BY fetched_at DESC
-                LIMIT ? OFFSET ?''',
-            (f'%{keyword}%', page_size, offset)
-        )
-        rows = [dict(r) for r in cur.fetchall()]
+        if total_count > 0:
+            # 查询当前页结果（仅有种帖子）
+            cur = conn.execute(
+                f'''SELECT tid, title, fid, forum_name, author, post_date,
+                           seed_count, magnet_links
+                    FROM threads
+                    WHERE title LIKE ? AND {magnet_filter}
+                    ORDER BY fetched_at DESC
+                    LIMIT ? OFFSET ?''',
+                (f'%{keyword}%', page_size, offset)
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+        else:
+            # 精确子串无结果时，按去除空格/标点后的规范化标题再搜一次
+            # 解决 TMDB 片名用空格，而本地库标题用点号（如 .第一章.）导致漏检
+            norm_kw = re.sub(r'[\s\W_]+', '', keyword, flags=re.UNICODE).lower()
+            if norm_kw:
+                norm_expr = _local_search_norm_expr('title')
+                like_kw = f'%{norm_kw}%'
+                params = list(_LOCAL_SEARCH_STRIP_CHARS)
+                cur = conn.execute(
+                    f'SELECT COUNT(*) as c FROM threads WHERE {norm_expr} LIKE ? AND {magnet_filter}',
+                    (*params, like_kw)
+                )
+                total_count = cur.fetchone()['c']
+                if total_count > 0:
+                    cur = conn.execute(
+                        f'''SELECT tid, title, fid, forum_name, author, post_date,
+                                   seed_count, magnet_links
+                            FROM threads
+                            WHERE {norm_expr} LIKE ? AND {magnet_filter}
+                            ORDER BY fetched_at DESC
+                            LIMIT ? OFFSET ?''',
+                        (*params, like_kw, page_size, offset)
+                    )
+                    rows = [dict(r) for r in cur.fetchall()]
 
     results: List[Dict[str, Any]] = []
     for r in rows:

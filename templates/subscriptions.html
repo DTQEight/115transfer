@@ -145,10 +145,16 @@
 </div>
 
 <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-    <div class="btn-group btn-group-sm" role="group">
-        <button type="button" class="btn btn-outline-primary wall-filter-btn active" data-filter="all" onclick="setWallFilter('all')">全部 <span id="cntAll">0</span></button>
-        <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="unsub" onclick="setWallFilter('unsub')">未订阅 <span id="cntUnsub">0</span></button>
-        <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="sub" onclick="setWallFilter('sub')">已订阅 <span id="cntSub">0</span></button>
+    <div class="d-flex flex-wrap align-items-center gap-2">
+        <div class="btn-group btn-group-sm" role="group">
+            <button type="button" class="btn btn-outline-primary wall-filter-btn active" data-filter="all" onclick="setWallFilter('all')">全部 <span id="cntAll">0</span></button>
+            <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="unsub" onclick="setWallFilter('unsub')">未订阅 <span id="cntUnsub">0</span></button>
+            <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="sub" onclick="setWallFilter('sub')">已订阅 <span id="cntSub">0</span></button>
+        </div>
+        <div class="input-group input-group-sm" style="width:220px;">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input type="search" class="form-control" id="wallSearchInput" placeholder="搜索海报墙片名 / 年份" autocomplete="off" oninput="onWallSearchInput()" onkeydown="if(event.key==='Enter'){onWallSearchEnter();}">
+        </div>
     </div>
     <div id="wallConfigAlert" class="small"></div>
 </div>
@@ -183,6 +189,7 @@
 
 {% block extra_script %}
     var _wallFilter = 'all';
+    var _wallQuery = '';
     var _wallItems = [];
     var _wallSubMap = {};
     var _manualResults = [];
@@ -287,6 +294,39 @@
         renderWall();
     }
 
+    function onWallSearchInput() {
+        const el = document.getElementById('wallSearchInput');
+        _wallQuery = (el ? el.value : '').trim().toLowerCase();
+        renderWall();
+    }
+
+    function wallItemMatchesQuery(d) {
+        if (!_wallQuery) return true;
+        const sub = _wallSubMap[d.tmdb_id];
+        const text = [
+            d.title || '', d.original_title || '', d.year || '',
+            d.tmdb_id || '', (sub && sub.candidate_title) || ''
+        ].join(' ').toLowerCase();
+        return text.indexOf(_wallQuery) !== -1;
+    }
+
+    // 海报墙本地无结果时按回车，自动带着关键词去 TMDB 搜索添加
+    function onWallSearchEnter() {
+        const q = document.getElementById('wallSearchInput').value.trim();
+        if (!q) return;
+        const localCount = _wallItems.filter(d => {
+            if (_wallFilter === 'unsub' && _wallSubMap[d.tmdb_id]) return false;
+            if (_wallFilter === 'sub' && !_wallSubMap[d.tmdb_id]) return false;
+            return wallItemMatchesQuery(d);
+        }).length;
+        if (localCount > 0) return;
+        const modalEl = document.getElementById('wallSearchModal');
+        const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+        document.getElementById('manualMovieQuery').value = q;
+        modal.show();
+        searchManualMovie();
+    }
+
     function wallCardHtml(d, sub) {
         const title = escapeHtml(d.title || '');
         const year = escapeHtml(d.year || '');
@@ -345,13 +385,16 @@
         const grid = document.getElementById('wallGrid');
         const empty = document.getElementById('wallEmpty');
         let list = _wallItems;
-        if (_wallFilter === 'unsub') list = _wallItems.filter(d => !_wallSubMap[d.tmdb_id]);
-        if (_wallFilter === 'sub') list = _wallItems.filter(d => !!_wallSubMap[d.tmdb_id]);
+        if (_wallFilter === 'unsub') list = list.filter(d => !_wallSubMap[d.tmdb_id]);
+        if (_wallFilter === 'sub') list = list.filter(d => !!_wallSubMap[d.tmdb_id]);
+        if (_wallQuery) list = list.filter(wallItemMatchesQuery);
         if (!list.length) {
             grid.innerHTML = '';
             empty.style.display = '';
             document.getElementById('wallEmptyText').textContent =
-                _wallItems.length ? '当前筛选下没有影片' : '暂无未入库影片，点击右上角「搜索添加」加片，或到设置页同步占位库';
+                _wallItems.length
+                    ? (_wallQuery ? '没有找到匹配「' + document.getElementById('wallSearchInput').value.trim() + '」的影片' : '当前筛选下没有影片')
+                    : '暂无未入库影片，点击右上角「搜索添加」加片，或到设置页同步占位库';
             return;
         }
         empty.style.display = 'none';

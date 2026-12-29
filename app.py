@@ -42,6 +42,7 @@ from blueprints.media_bp import bp as media_bp
 from blueprints.cloud115_bp import bp as cloud115_bp
 from blueprints.wechat_bp import bp as wechat_bp
 from blueprints.jellyfin_bp import bp as jellyfin_bp
+from blueprints.subscription_bp import bp as subscription_bp, _reschedule_subscription_jobs
 
 
 app = Flask(__name__)
@@ -474,9 +475,9 @@ def logs_clear():
 
 # ==================== 蓝图注册 ====================
 
-for _bp in (movies_bp, douban_bp, forum_bp, media_bp, cloud115_bp, wechat_bp, jellyfin_bp):
+for _bp in (movies_bp, douban_bp, forum_bp, media_bp, cloud115_bp, wechat_bp, jellyfin_bp, subscription_bp):
     app.register_blueprint(_bp)
-logger.info('[启动] 蓝图已注册: movies/douban/forum/media/cloud115/wechat/jellyfin')
+logger.info('[启动] 蓝图已注册: movies/douban/forum/media/cloud115/wechat/jellyfin/subscription')
 
 
 if __name__ == '__main__':
@@ -489,6 +490,7 @@ if __name__ == '__main__':
             _reschedule_auto_sync()
             _reschedule_forum_monitor()
             _reschedule_forum_monitor_progress_push()
+            _reschedule_subscription_jobs()
             logger.info('[调度器] APScheduler 已启动')
         except Exception as e:
             logger.error(f'[调度器] 启动失败: {e}')

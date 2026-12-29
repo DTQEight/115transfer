@@ -1,0 +1,274 @@
+"""Emby 订阅域：占位发现库配置、同步、收藏订阅处理、订阅管理页。"""
+from typing import List, Optional, Tuple, Union
+
+from apscheduler.triggers.interval import IntervalTrigger
+from flask import Blueprint, Response, jsonify, render_template, request
+
+import emby
+import subscription
+from core import *
+
+bp = Blueprint('subscription', __name__)
+
+_SUB_LISTS_ALLOWED = ('trending', 'popular', 'upcoming', 'now_playing', 'top_rated')
+_SUB_SOURCES_ALLOWED = ('local', 'bt0', 'grab4k', 'remote')
+_SUB_RES_ALLOWED = ('2160p', '1080p', '720p', '480p')
+
+
+def _sub_form_bool(name: str, default: bool = False) -> bool:
+    v = request.form.get(name)
+    if v is None:
+        return default
+    return str(v).strip().lower() in ('1', 'true', 'on', 'yes')
+
+
+def _sub_csv_list(name: str, allowed: Optional[Tuple[str, ...]] = None) -> List[str]:
+    raw = request.form.get(name, '')
+    vals = [x.strip() for x in str(raw).split(',') if x.strip()]
+    if allowed is not None:
+        vals = [x for x in vals if x in allowed]
+    return vals
+
+
+def _sub_clamp_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(str(request.form.get(name, '')).strip() or default)
+    except (TypeError, ValueError):
+        v = default
+    return max(lo, min(hi, v))
+
+
+@bp.route('/subscriptions')
+def subscriptions_page():
+    return render_template('subscriptions.html', version=VERSION)
+
+
+@bp.route('/subscriptions/config', methods=['GET'])
+def subscription_get_config():
+    cfg = emby.get_config()
+    api_key = emby.get_api_key(cfg)
+    tmdb_configured = False
+    try:
+        from media.tmdb import get_tmdb_api_key
+        tmdb_configured = bool(get_tmdb_api_key())
+    except Exception:
+        pass
+    return jsonify({
+        'success': True,
+        'base_url': cfg.get('base_url', ''),
+        'api_key_masked': ('****' + api_key[-4:]) if api_key else '',
+        'has_api_key': bool(api_key),
+        'configured': emby.is_configured(cfg),
+        'tmdb_configured': tmdb_configured,
+        'discover_library_name': cfg.get('discover_library_name', '待订阅'),
+        'discover_library_id': cfg.get('discover_library_id', ''),
+        'real_library_ids': cfg.get('real_library_ids', []),
+        'user_ids': cfg.get('user_ids', []),
+        'library_dir': cfg.get('library_dir', ''),
+        'placeholder_video_url': cfg.get('placeholder_video_url', ''),
+        'placeholder_video_hint': request.host_url.rstrip('/') + '/static/placeholder/coming_soon.mp4',
+        'max_items': cfg.get('max_items', 120),
+        'lists': cfg.get('lists', []),
+        'search_sources': cfg.get('search_sources', []),
+        'prefer_resolutions': cfg.get('prefer_resolutions', []),
+        'auto_transfer': bool(cfg.get('auto_transfer', True)),
+        'save_dir_name': cfg.get('save_dir_name', '订阅待整理'),
+        'auto_discovery': bool(cfg.get('auto_discovery', True)),
+        'auto_favorites': bool(cfg.get('auto_favorites', True)),
+        'auto_process': bool(cfg.get('auto_process', True)),
+        'discovery_interval_hours': cfg.get('discovery_interval_hours', 6),
+        'favorite_poll_minutes': cfg.get('favorite_poll_minutes', 2),
+        'process_interval_minutes': cfg.get('process_interval_minutes', 5),
+        'release_grace_days': cfg.get('release_grace_days', 7),
+    })
+
+
+@bp.route('/subscriptions/config', methods=['POST'])
+def subscription_set_config():
+    base_url = (request.form.get('base_url') or '').strip().rstrip('/')
+    api_key_input = (request.form.get('api_key') or '').strip()
+    if not base_url:
+        return jsonify({'success': False, 'message': 'Emby 地址不能为空'})
+
+    key_unchanged = (not api_key_input) or api_key_input == '****' or api_key_input.startswith('****')
+    if key_unchanged:
+        test_key = emby.get_api_key(emby.load_config())
+        if not test_key:
+            return jsonify({'success': False, 'message': '请填写 Emby API Key'})
+    else:
+        test_key = api_key_input
+
+    ok, test_msg = emby.test_connection(base_url, test_key)
+    if not ok:
+        return jsonify({'success': False, 'message': f'连接测试失败: {test_msg}'})
+
+    discover_library_name = (request.form.get('discover_library_name') or '待订阅').strip() or '待订阅'
+    discover_library_id = (request.form.get('discover_library_id') or '').strip()
+    library_dir = (request.form.get('library_dir') or '').strip() or emby.DEFAULT_CONFIG['library_dir']
+    placeholder_video_url = (request.form.get('placeholder_video_url') or '').strip()
+    max_items = _sub_clamp_int('max_items', 120, 10, 500)
+    lists = _sub_csv_list('lists', _SUB_LISTS_ALLOWED)
+    sources = _sub_csv_list('search_sources', _SUB_SOURCES_ALLOWED)
+    prefer_res = _sub_csv_list('prefer_resolutions', _SUB_RES_ALLOWED)
+    if not lists:
+        return jsonify({'success': False, 'message': '至少保留一个发现列表'})
+    if not sources:
+        return jsonify({'success': False, 'message': '至少启用一个搜索来源'})
+    if not prefer_res:
+        prefer_res = list(emby.DEFAULT_CONFIG['prefer_resolutions'])
+    real_library_ids = _sub_csv_list('real_library_ids')
+    user_ids = _sub_csv_list('user_ids')
+    auto_transfer = _sub_form_bool('auto_transfer', True)
+    save_dir_name = (request.form.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
+    auto_discovery = _sub_form_bool('auto_discovery', True)
+    auto_favorites = _sub_form_bool('auto_favorites', True)
+    auto_process = _sub_form_bool('auto_process', True)
+    discovery_hours = _sub_clamp_int('discovery_interval_hours', 6, 1, 168)
+    poll_minutes = _sub_clamp_int('favorite_poll_minutes', 2, 1, 60)
+    process_minutes = _sub_clamp_int('process_interval_minutes', 5, 1, 1440)
+    grace_days = _sub_clamp_int('release_grace_days', 7, 0, 60)
+
+    def _update(cfg):
+        cfg['base_url'] = base_url
+        if not key_unchanged:
+            cfg['api_key'] = emby.encrypt_api_key(api_key_input)
+        cfg['enabled'] = True
+        cfg['discover_library_name'] = discover_library_name
+        cfg['discover_library_id'] = discover_library_id
+        cfg['real_library_ids'] = real_library_ids
+        cfg['user_ids'] = user_ids
+        cfg['library_dir'] = library_dir
+        cfg['placeholder_video_url'] = placeholder_video_url
+        cfg['max_items'] = max_items
+        cfg['lists'] = lists
+        cfg['search_sources'] = sources
+        cfg['prefer_resolutions'] = prefer_res
+        cfg['auto_transfer'] = auto_transfer
+        cfg['save_dir_name'] = save_dir_name
+        cfg['auto_discovery'] = auto_discovery
+        cfg['auto_favorites'] = auto_favorites
+        cfg['auto_process'] = auto_process
+        cfg['discovery_interval_hours'] = discovery_hours
+        cfg['favorite_poll_minutes'] = poll_minutes
+        cfg['process_interval_minutes'] = process_minutes
+        cfg['release_grace_days'] = grace_days
+
+    emby.update_config(_update)
+    _reschedule_subscription_jobs()
+
+    note = ''
+    if not discover_library_id:
+        lib_id, lib_err = emby.resolve_discover_library_id(emby.get_config())
+        if lib_id:
+            note = f'；已定位媒体库「{discover_library_name}」'
+        else:
+            note = f'；注意：{lib_err}'
+    return jsonify({'success': True, 'message': f'配置保存成功。{test_msg}{note}'})
+
+
+@bp.route('/subscriptions/emby/libraries', methods=['GET'])
+def subscription_emby_libraries():
+    base_url = (request.args.get('base_url') or '').strip().rstrip('/')
+    api_key = (request.args.get('api_key') or '').strip()
+    if not base_url or not api_key or api_key == '****' or api_key.startswith('****'):
+        cfg = emby.get_config()
+        base_url = base_url or (cfg.get('base_url') or '').strip()
+        api_key = emby.get_api_key(cfg)
+    libs, err = emby.get_libraries(base_url, api_key)
+    if err:
+        return jsonify({'success': False, 'message': err})
+    return jsonify({'success': True, 'libraries': libs})
+
+
+@bp.route('/subscriptions/discovery/sync', methods=['POST'])
+def subscription_discovery_sync():
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'})
+    subscription.trigger_async('discovery')
+    return jsonify({'success': True, 'message': '占位发现库同步已在后台开始，稍后查看状态'})
+
+
+@bp.route('/subscriptions/favorites/sync', methods=['POST'])
+def subscription_favorites_sync():
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'})
+    subscription.trigger_async('favorites')
+    return jsonify({'success': True, 'message': '收藏同步已在后台开始，稍后查看状态'})
+
+
+@bp.route('/subscriptions/process', methods=['POST'])
+def subscription_process_run():
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'})
+    force = _sub_form_bool('force', False)
+    subscription.trigger_async('process', force=force)
+    return jsonify({'success': True, 'message': '订阅处理已在后台开始，稍后查看状态'})
+
+
+@bp.route('/subscriptions/overview', methods=['GET'])
+def subscription_overview():
+    data = subscription.get_overview()
+    return jsonify({
+        'success': True,
+        'emby_configured': emby.is_configured(),
+        **data,
+    })
+
+
+@bp.route('/subscriptions/<int:sub_id>/cancel', methods=['POST'])
+def subscription_cancel(sub_id: int):
+    result = subscription.cancel_subscription(sub_id)
+    status = 200 if result.get('success') else 400
+    return jsonify(result), status
+
+
+@bp.route('/subscriptions/<int:sub_id>/retry', methods=['POST'])
+def subscription_retry(sub_id: int):
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'}), 400
+    result = subscription.retry_subscription(sub_id)
+    status = 200 if result.get('success') else 400
+    return jsonify(result), status
+
+
+def _job_subscription_discovery() -> None:
+    subscription.sync_discovery()
+
+
+def _job_subscription_favorites() -> None:
+    subscription.sync_favorites()
+
+
+def _job_subscription_process() -> None:
+    subscription.process_pending(force=False)
+
+
+def _reschedule_subscription_jobs() -> None:
+    """按配置注册/更新订阅相关定时任务"""
+    if scheduler is None:
+        return
+    cfg = emby.get_config()
+    specs = [
+        ('subscription_discovery', _job_subscription_discovery,
+         bool(cfg.get('auto_discovery', True)), int(cfg.get('discovery_interval_hours') or 6) * 3600),
+        ('subscription_favorites', _job_subscription_favorites,
+         bool(cfg.get('auto_favorites', True)), int(cfg.get('favorite_poll_minutes') or 2) * 60),
+        ('subscription_process', _job_subscription_process,
+         bool(cfg.get('auto_process', True)), int(cfg.get('process_interval_minutes') or 5) * 60),
+    ]
+    for job_id, func, enabled, seconds in specs:
+        try:
+            scheduler.remove_job(job_id)
+        except Exception:
+            pass
+        if not enabled or not emby.is_configured(cfg) or seconds <= 0:
+            continue
+        scheduler.add_job(
+            func,
+            trigger=IntervalTrigger(seconds=seconds),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        logger.info(f'[订阅调度] 已启用 {job_id}，间隔 {seconds} 秒')

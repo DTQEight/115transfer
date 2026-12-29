@@ -21,6 +21,8 @@ COPY forum_monitor.py .
 COPY split_seeds.py .
 COPY transfer_history.py .
 COPY jellyfin.py .
+COPY emby.py .
+COPY subscription.py .
 COPY media/ media/
 COPY static/ static/
 COPY templates/ templates/

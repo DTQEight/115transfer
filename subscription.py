@@ -513,8 +513,18 @@ def _write_placeholder(base_dir: str, item: Dict[str, Any], cfg: Dict[str, Any])
     os.makedirs(folder, exist_ok=True)
     changed = False
     nfo_path = os.path.join(folder, f'{folder_name}.nfo')
-    if _write_if_changed(nfo_path, _build_nfo(item)):
-        changed = True
+    # Emby 扫描后会把整理过的元数据回写到本地 NFO，因此只要已有同一 tmdbid 的 NFO
+    # 就不重复覆盖，避免每次同步都与 Emby 相互改写并反复触发媒体库刷新
+    existing_nfo = ''
+    if os.path.exists(nfo_path):
+        try:
+            with open(nfo_path, 'r', encoding='utf-8') as f:
+                existing_nfo = f.read()
+        except Exception:
+            existing_nfo = ''
+    if not (existing_nfo and f"tmdbid>{item['tmdb_id']}<" in existing_nfo):
+        if _write_if_changed(nfo_path, _build_nfo(item)):
+            changed = True
     strm_path = os.path.join(folder, f'{folder_name}.strm')
     if _write_if_changed(strm_path, _placeholder_target(cfg) + '\n'):
         changed = True

@@ -867,6 +867,17 @@ def _norm_text(s: str) -> str:
     return re.sub(r'[\s\W_]+', '', s, flags=re.UNICODE)
 
 
+def _keyword_hit(keyword: str, text: str) -> bool:
+    """匹配自定义关键词；短英文词按词边界匹配，避免 ALT 命中 salt 之类误判"""
+    kw = (keyword or '').strip().lower()
+    if not kw:
+        return False
+    t = (text or '').lower()
+    if len(kw) <= 4 and re.fullmatch(r'[a-z0-9]+', kw):
+        return re.search(r'(?<![a-z0-9])' + re.escape(kw) + r'(?![a-z0-9])', t) is not None
+    return kw in t
+
+
 def _detect_resolution(title: str) -> str:
     low = (title or '').lower()
     if re.search(r'2160p|\b4k\b|\buhd\b', low):
@@ -1032,10 +1043,10 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
         low = (title + ' ' + desc).lower()
         if any(b in low for b in _BAD_TITLE_KEYWORDS):
             continue
-        if include_kws and not any(k in low for k in include_kws):
+        if include_kws and not any(_keyword_hit(k, low) for k in include_kws):
             rule_skipped += 1
             continue
-        if exclude_kws and any(k in low for k in exclude_kws):
+        if exclude_kws and any(_keyword_hit(k, low) for k in exclude_kws):
             rule_skipped += 1
             continue
         norm = _norm_text(title + ' ' + desc)

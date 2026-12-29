@@ -48,7 +48,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'prefer_resolutions': ['2160p', '1080p', '720p'],
     # 自定义匹配规则
     'match_keywords': [],
-    'match_include_keywords': [],
+    'match_include_keywords': [
+        'DreamHD', 'QuickIO', 'PandaQT', 'MOMOWEB', 'ParkHD', 'Xiaomi',
+        'CTRLWEB', 'CTRLHD', 'MOMOHD', 'GPTHD', 'MiniHD', 'ALT',
+    ],
     'match_exclude_keywords': [],
     'match_min_size_gb': 0,
     'match_max_size_gb': 0,

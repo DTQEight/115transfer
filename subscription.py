@@ -1303,12 +1303,16 @@ def _get_real_tmdb_ids(cfg: Dict[str, Any], base_url: str, api_key: str,
     return ids, None
 
 
-def search_tmdb_movies(query: str, year: str = '') -> List[Dict[str, Any]]:
-    """搜索 TMDB 电影（手动添加老电影入口）"""
+def search_tmdb_movies(query: str, year: str = '', page: int = 1) -> List[Dict[str, Any]]:
+    """搜索 TMDB 电影（海报墙全局搜索 / 手动添加老电影入口）"""
     q = str(query or '').strip()
     if not q:
         raise RuntimeError('请输入片名关键词')
-    params: Dict[str, Any] = {'query': q}
+    try:
+        page_num = max(1, min(500, int(page or 1)))
+    except (TypeError, ValueError):
+        page_num = 1
+    params: Dict[str, Any] = {'query': q, 'page': page_num, 'include_adult': 'false'}
     if str(year or '').strip().isdigit():
         params['primary_release_year'] = int(str(year).strip())
     data = _tmdb_get('/search/movie', params)
@@ -1329,7 +1333,7 @@ def search_tmdb_movies(query: str, year: str = '') -> List[Dict[str, Any]]:
         sub_map = {int(r['tmdb_id']): r['status']
                    for r in conn.execute("SELECT tmdb_id, status FROM subscriptions WHERE status != 'cancelled'")}
     out: List[Dict[str, Any]] = []
-    for r in results[:12]:
+    for r in results[:20]:
         tid = r.get('id')
         if not tid:
             continue

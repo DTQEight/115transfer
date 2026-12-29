@@ -374,13 +374,17 @@ def subscription_tmdb_search():
     if not query:
         return jsonify({'success': False, 'message': '请输入片名关键词'})
     try:
-        results = subscription.search_tmdb_movies(query, year)
+        page = max(1, min(500, int(request.args.get('page') or 1)))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        results = subscription.search_tmdb_movies(query, year, page=page)
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
     for r in results:
         p = str(r.get('poster_path') or '').lstrip('/')
         r['poster_url'] = f'/poster?f={p}&size=w342' if p else ''
-    return jsonify({'success': True, 'results': results})
+    return jsonify({'success': True, 'page': page, 'results': results})
 
 
 @bp.route('/subscriptions/manual/add', methods=['POST'])

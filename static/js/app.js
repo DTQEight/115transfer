@@ -696,12 +696,12 @@
         var magnetSearchMovieId = 0;
         var magnetSearchMoviePage = 0;
         var magnetSearchKeyword = '';
-        // 四个来源分开保存，各自一个 tab，不做前端分页
-        var magnetTabResults = {local: [], bt0: [], remote: [], grab4k: []};
-        var magnetTabTotals = {local: 0, bt0: 0, remote: 0, grab4k: 0};
+        // 三个来源分开保存，各自一个 tab，不做前端分页
+        var magnetTabResults = {local: [], bt0: [], remote: []};
+        var magnetTabTotals = {local: 0, bt0: 0, remote: 0};
         var magnetActiveTab = 'local';
         // 每个 tab 独立的清晰度筛选状态（'' 表示全部）
-        var magnetTabFilter = {local: '', bt0: '', remote: '', grab4k: ''};
+        var magnetTabFilter = {local: '', bt0: '', remote: ''};
 
         function copyText(text) {
             if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -835,8 +835,7 @@
             var list = magnetTabResults[key] || [];
             var html = '<div data-magnet-tab-pane="' + key + '" style="display:' + (key === magnetActiveTab ? '' : 'none') + ';">';
             if (list.length === 0) {
-                var tip = key === 'bt0' ? '2bt0 资源库未配置或无结果'
-                    : (key === 'grab4k' ? 'Grab4K 资源库未上传或无结果' : '无结果');
+                var tip = key === 'bt0' ? '2bt0 资源库未配置或无结果' : '无结果';
                 html += '<p class="text-muted text-center py-3 mb-0">' + tip + '</p></div>';
                 return html;
             }
@@ -855,7 +854,7 @@
                 var fmt = r._format || '其他';
                 var badgeColor = getFormatBadgeColor(fmt);
                 var isBt0 = (key === 'bt0');
-                var isCached = (key === 'bt0' || key === 'grab4k');
+                var isCached = (key === 'bt0');
                 var metaParts = [r.forum || ''];
                 if (r.size) metaParts.push(r.size);
                 if (!isCached) metaParts.push((r.replies || '0') + '回复', (r.views || '0') + '查看');
@@ -863,10 +862,9 @@
                 var sizeBadge = r.size ? '<span class="badge bg-secondary ms-1">' + escapeHtml(r.size) + '</span>' : '';
                 var directMagnet = r.magnet || '';
                 var sourceLabel = isBt0 ? '2bt0 资源库'
-                    : (key === 'local' ? '本地数据库' : (key === 'grab4k' ? 'Grab4K 资源库' : '论坛实时'));
+                    : (key === 'local' ? '本地数据库' : '论坛实时');
                 var magnetBtnTitle = directMagnet
-                    ? (isBt0 ? '磁力来自 2bt0 资源库（本地缓存）'
-                        : (key === 'grab4k' ? '磁力来自 Grab4K 资源库' : '磁力来自本地数据库缓存'))
+                    ? (isBt0 ? '磁力来自 2bt0 资源库（本地缓存）' : '磁力来自本地数据库缓存')
                     : '本地无缓存，需访问论坛获取';
                 var mid = magnetItemId(key, r.tid);
                 var did = mid + '-detail';
@@ -880,7 +878,6 @@
                             '<div class="fw-bold small"><span class="badge bg-' + badgeColor + ' me-1">' + fmt + '</span>' + title + sizeBadge + '</div>' +
                             '<small class="text-muted"><span class="badge bg-' + meta.badge + ' me-1">来源：' + sourceLabel + '</span>' + escapeHtml(metaParts.join(' · ')) + '</small>' +
                         '</div>' +
-                        (key === 'grab4k' && r.link115 ? '<a class="badge bg-primary text-decoration-none me-1" href="' + escapeHtml(r.link115) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="打开115网盘链接转存">115</a>' : '') +
                         '<span class="badge ' + (directMagnet ? 'bg-success' : 'bg-info') + ' fetch-magnet-badge" title="' + magnetBtnTitle + '">' + (directMagnet ? '本地' : '获取') + '</span>' +
                     '</div>' +
                     '<div class="mt-1" id="' + did + '"></div>' +
@@ -933,12 +930,11 @@
                 }
                 var totalAll = ((result.local && result.local.total_count) || 0) +
                                ((result.bt0 && result.bt0.total_count) || 0) +
-                               ((result.remote && result.remote.total_count) || 0) +
-                               ((result.grab4k && result.grab4k.total_count) || 0);
+                               ((result.remote && result.remote.total_count) || 0);
                 if (totalAll === 0) {
                     if (sources.length === 1 && sources[0] === 'local') {
                         el.innerHTML = '<p class="text-muted text-center">本地数据库没有找到结果。' +
-                            '如需扩大范围，请勾选上方其他来源（2bt0 / 论坛实时 / Grab4K）后再搜索。</p>';
+                            '如需扩大范围，请勾选上方其他来源（2bt0 / 论坛实时）后再搜索。</p>';
                     } else {
                         el.innerHTML = '<p class="text-muted text-center">未找到结果（已搜索勾选的来源）</p>';
                     }
@@ -948,32 +944,29 @@
                 var srcMeta = {
                     local: {label: '本地数据库', icon: 'bi-hdd-network', badge: 'success'},
                     bt0: {label: '2bt0 资源库', icon: 'bi-database', badge: 'info'},
-                    remote: {label: '论坛实时', icon: 'bi-globe2', badge: 'warning'},
-                    grab4k: {label: 'Grab4K 资源库', icon: 'bi-collection-play', badge: 'primary'}
+                    remote: {label: '论坛实时', icon: 'bi-globe2', badge: 'warning'}
                 };
                 magnetTabTotals = {
                     local: (result.local && result.local.total_count) || 0,
                     bt0: (result.bt0 && result.bt0.total_count) || 0,
-                    remote: (result.remote && result.remote.total_count) || 0,
-                    grab4k: (result.grab4k && result.grab4k.total_count) || 0
+                    remote: (result.remote && result.remote.total_count) || 0
                 };
                 magnetTabResults = {
                     local: (result.local && result.local.results) || [],
                     bt0: (result.bt0 && result.bt0.results) || [],
-                    remote: (result.remote && result.remote.results) || [],
-                    grab4k: (result.grab4k && result.grab4k.results) || []
+                    remote: (result.remote && result.remote.results) || []
                 };
                 // 每行标记自己真实的来源，避免统一显示成"本地数据库"
-                ['local', 'bt0', 'remote', 'grab4k'].forEach(function(k) {
+                ['local', 'bt0', 'remote'].forEach(function(k) {
                     magnetTabResults[k].forEach(function(r) {
                         r.source = k;
                         r._format = detectFormat(r.title || '');
                     });
                 });
                 // 新一次搜索重置各 tab 的清晰度筛选
-                magnetTabFilter = {local: '', bt0: '', remote: '', grab4k: ''};
+                magnetTabFilter = {local: '', bt0: '', remote: ''};
                 // 只展示勾选来源的 tab
-                var order = ['local', 'bt0', 'remote', 'grab4k'].filter(function(k) { return sources.indexOf(k) >= 0; });
+                var order = ['local', 'bt0', 'remote'].filter(function(k) { return sources.indexOf(k) >= 0; });
                 magnetActiveTab = order[0] || 'local';
                 for (var oi = 0; oi < order.length; oi++) {
                     if (magnetTabResults[order[oi]].length > 0) { magnetActiveTab = order[oi]; break; }
@@ -1014,8 +1007,7 @@
                 var el = document.getElementById(magnetItemId(tabKey, r.tid) + '-detail');
                 if (r.magnet) {
                     // 本地库 / 资源库已缓存磁力，直接展示，无需远端请求
-                    var srcLabel = r.source === 'bt0' ? '资源库磁力'
-                        : (r.source === 'grab4k' ? 'Grab4K 资源库磁力' : '本地缓存磁力');
+                    var srcLabel = r.source === 'bt0' ? '资源库磁力' : '本地缓存磁力';
                     if (el) el.innerHTML = '<small class="text-success text-break">' + srcLabel + '：' + escapeHtml(r.magnet) + '</small>';
                     return;
                 }
@@ -1056,8 +1048,7 @@
                     if (!el) return;
                     var magnet = m.magnet;
                     var srcLabel = m.source === 'bt0' ? '2bt0 资源库磁力'
-                        : (m.source === 'local' ? '本地缓存磁力'
-                        : (m.source === 'grab4k' ? 'Grab4K 资源库磁力' : '论坛磁力'));
+                        : (m.source === 'local' ? '本地缓存磁力' : '论坛磁力');
                     el.innerHTML = '<small class="text-success text-break d-block">' + srcLabel + '：' + escapeHtml(magnet) + '</small>' + '<div class="input-group input-group-sm">' +
                         '<input type="text" class="form-control" value="' + escapeHtml(magnet) + '" readonly onclick="event.stopPropagation();this.select()">' +
                         '<button class="btn btn-outline-secondary" data-magnet="' + escapeHtml(magnet) + '" onclick="event.stopPropagation();copyText(this.dataset.magnet)">复制</button>' +

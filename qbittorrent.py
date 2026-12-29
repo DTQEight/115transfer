@@ -172,8 +172,19 @@ def add_torrent_bytes(torrent_bytes: bytes, infohash: str = '', filename: str = 
     if resp.status_code == 415:
         return False, 'qBittorrent 拒绝该种子（种子内容无效）'
     text = (resp.text or '').strip()
-    if resp.status_code == 200 and ('ok' in text.lower() or not text):
-        return True, '已添加到 qBittorrent 下载'
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+            if isinstance(data, dict) and ('success_count' in data or 'added_torrent_ids' in data):
+                if int(data.get('success_count') or 0) > 0 or (data.get('added_torrent_ids') or []):
+                    return True, '已添加到 qBittorrent 下载'
+                if int(data.get('failure_count') or 0) > 0:
+                    return False, 'qBittorrent 添加失败（可能种子无效或已存在）'
+                return False, 'qBittorrent 未接受该种子'
+        except Exception:
+            pass
+        if 'ok' in text.lower() or not text:
+            return True, '已添加到 qBittorrent 下载'
     if 'fails' in text.lower():
         return False, 'qBittorrent 添加失败（可能种子无效或已存在）'
     return False, f'qBittorrent 返回状态码 {resp.status_code}: {text[:120]}'

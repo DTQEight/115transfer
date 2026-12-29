@@ -1192,6 +1192,7 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
     auto_transfer = bool(cfg.get('auto_transfer', True))
     notify_no_resource = bool(cfg.get('notify_no_resource', True)) and _wechat_notify_configured()
     no_resource_notices: List[Dict[str, Any]] = []
+    auto_clean_targets: List[Optional[str]] = []
 
     with _db() as conn:
         # 1) 入库检测：真实媒体库出现即完成，并移除占位
@@ -1321,6 +1322,8 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                     )
                 except Exception:
                     pass
+                if not is_mp and save_path_id not in auto_clean_targets:
+                    auto_clean_targets.append(save_path_id)
                 transferred += 1
                 logger.info(f'[订阅转存] 「{sub["title"]}」提交成功: {best.get("title")} -> {via_desc}')
             else:
@@ -1333,6 +1336,14 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 _add_event(conn, sub_id, tid, 'transfer_failed',
                            f'「{sub["title"]}」转存/下载提交失败: {msg}，第{new_attempts}次尝试，下次重试 {next_run}')
                 failed += 1
+
+    # 115 订阅转存成功后，复用转存后自动维护：四轮延迟清理无效小文件 + 去除文件夹站点前缀
+    for clean_cid in auto_clean_targets:
+        try:
+            from blueprints.cloud115_bp import _schedule_auto_clean
+            _schedule_auto_clean(clean_cid)
+        except Exception as e:
+            logger.warning(f'[订阅转存] 登记自动清理/去前缀失败 cid={clean_cid}: {e}')
 
     if no_resource_notices:
         try:

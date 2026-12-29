@@ -52,13 +52,28 @@
         top: 7px;
         left: 7px;
         z-index: 2;
+        max-width: calc(100% - 14px);
         font-size: .66rem;
         padding: .25em .5em;
         border-radius: 4px;
         color: #fff;
         backdrop-filter: blur(4px);
         background: rgba(0, 0, 0, .55);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
+    .wall-progress {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 4px;
+        z-index: 2;
+        background: rgba(255, 255, 255, .2);
+    }
+    .wall-progress > div { height: 100%; background: #0d6efd; transition: width .4s ease; }
+    .wall-progress.done > div { background: #198754; }
     .wall-status.st-sub { background: rgba(13, 110, 253, .88); }
     .wall-status.st-done { background: rgba(25, 135, 84, .9); }
     .wall-status.st-wait { background: rgba(13, 202, 240, .88); color: #063b4a; }
@@ -183,6 +198,82 @@
     };
     const SOURCE_LABELS = { local: '本地库', bt0: '2bt0', grab4k: 'Grab4K', remote: '论坛', mp: 'PT' };
 
+    function fmtBytes(bytes) {
+        const n = Number(bytes || 0);
+        if (!n || n <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let i = 0, v = n;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return v.toFixed(i >= 2 ? 1 : 0) + ' ' + units[i];
+    }
+    function fmtSpeed(bps) {
+        const n = Number(bps || 0);
+        if (n <= 0) return '0 B/s';
+        return fmtBytes(n) + '/s';
+    }
+    function fmtEta(sec) {
+        const n = Number(sec || 0);
+        if (n < 0 || n >= 8640000) return '';
+        if (n < 60) return n + '秒';
+        if (n < 3600) return Math.floor(n / 60) + '分钟';
+        if (n < 86400) return (n / 3600).toFixed(1) + '小时';
+        return (n / 86400).toFixed(1) + '天';
+    }
+
+    // 将 qBittorrent 任务状态转换为海报墙显示信息
+    function qbCardInfo(sub) {
+        const qb = (sub && sub.qb_status) || {};
+        const state = qb.state || '';
+        const pct = Math.max(0, Math.min(100, Math.round(Number(qb.progress || 0) * 100)));
+        const info = { label: '下载中 ' + pct + '%', cls: 'st-sub', pct: pct, detail: '', progress: true, done: false };
+        if (state === 'missing') {
+            return { label: 'qB 无任务', cls: 'st-fail', pct: 0, detail: 'qB 任务可能已被删除', progress: false };
+        }
+        if (state === 'unconfigured') {
+            return { label: '未配置 qB', cls: 'st-fail', pct: 0, detail: '', progress: false };
+        }
+        if (state === 'unknown') {
+            return { label: 'qB 状态异常', cls: 'st-fail', pct: 0, detail: qb.error || '', progress: false };
+        }
+        if (state === 'error' || state === 'missingFiles') {
+            return { label: '下载异常', cls: 'st-fail', pct: pct, detail: state, progress: true };
+        }
+        if (['downloading', 'forcedDL', 'forcedMetaDL'].includes(state)) {
+            const eta = fmtEta(qb.eta);
+            info.detail = fmtSpeed(qb.dlspeed) + (eta ? ' · 剩余 ' + eta : '');
+            return info;
+        }
+        if (state === 'metaDL') {
+            return { label: '获取种子信息', cls: 'st-wait', pct: 0, detail: '', progress: false };
+        }
+        if (state === 'stalledDL') {
+            return { label: '等待资源 ' + pct + '%', cls: 'st-wait', pct: pct,
+                     detail: '种子 ' + (qb.num_seeds || 0), progress: true };
+        }
+        if (state === 'queuedDL') {
+            return { label: '排队中 ' + pct + '%', cls: 'st-wait', pct: pct, detail: '', progress: true };
+        }
+        if (['checkingDL', 'checkingResumeData', 'checkingUP'].includes(state)) {
+            return { label: '校验中 ' + pct + '%', cls: 'st-wait', pct: pct, detail: '', progress: true };
+        }
+        if (state === 'allocating') {
+            return { label: '分配空间 ' + pct + '%', cls: 'st-wait', pct: pct, detail: '', progress: true };
+        }
+        if (state === 'moving') {
+            return { label: '移动文件中', cls: 'st-sub', pct: 100, detail: '', progress: true, done: true };
+        }
+        if (['pausedDL', 'stoppedDL'].includes(state)) {
+            return { label: '已暂停 ' + pct + '%', cls: 'st-fail', pct: pct, detail: '', progress: true };
+        }
+        if (['uploading', 'forcedUP', 'stalledUP', 'queuedUP'].includes(state)) {
+            return { label: '已完成 · 做种中', cls: 'st-done', pct: 100, detail: '', progress: true, done: true };
+        }
+        if (['pausedUP', 'stoppedUP'].includes(state)) {
+            return { label: '下载完成', cls: 'st-done', pct: 100, detail: '等待整理入库', progress: true, done: true };
+        }
+        return info;
+    }
+
     function fmtStatus(s) { return STATUS_LABELS[s] || s || '-'; }
     function subBadge(s) {
         return '<span class="badge ' + (STATUS_CLASSES[s] || 'bg-secondary') + '">' + escapeHtml(fmtStatus(s)) + '</span>';
@@ -203,6 +294,8 @@
         let statusLabel = '待订阅';
         let statusClass = '';
         let heart = '';
+        let progressHtml = '';
+        let detailOverride = '';
         if (sub) {
             if (sub.status === 'pending') {
                 statusLabel = '搜索中'; statusClass = 'st-sub';
@@ -211,7 +304,16 @@
                 statusLabel = '待上映'; statusClass = 'st-wait';
                 heart = '<button class="wall-heart active" type="button" title="取消订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
             } else if (sub.status === 'transferred') {
-                statusLabel = '下载中'; statusClass = 'st-sub';
+                if (sub.source === 'mp') {
+                    const qi = qbCardInfo(sub);
+                    statusLabel = qi.label; statusClass = qi.cls;
+                    if (qi.detail) detailOverride = qi.detail;
+                    if (qi.progress) {
+                        progressHtml = '<div class="wall-progress' + (qi.done ? ' done' : '') + '"><div style="width:' + qi.pct + '%"></div></div>';
+                    }
+                } else {
+                    statusLabel = '已转存 115'; statusClass = 'st-sub';
+                }
                 heart = '<span class="wall-heart disabled" title="已提交下载，等待入库"><i class="bi bi-hourglass-split"></i></span>';
             } else if (sub.status === 'completed') {
                 statusLabel = '已完成'; statusClass = 'st-done';
@@ -222,17 +324,20 @@
         } else {
             heart = '<button class="wall-heart" type="button" title="订阅" onclick="subscribeWall(' + d.tmdb_id + ')"><i class="bi bi-heart"></i></button>';
         }
-        const subline = sub && sub.candidate_title
+        const matchedLine = sub && sub.candidate_title
             ? '命中：' + escapeHtml(String(sub.candidate_title).slice(0, 28))
-            : (sub && sub.last_error ? escapeHtml(String(sub.last_error).slice(0, 32)) : (d.original_title || ''));
+            : (sub && sub.last_error ? escapeHtml(String(sub.last_error).slice(0, 32)) : '');
+        const subline = detailOverride
+            ? escapeHtml(detailOverride)
+            : (matchedLine || escapeHtml(d.original_title || ''));
         return '<div class="wall-card">' +
             '<div class="wall-poster">' +
                 '<div class="wall-fallback">' + title + '</div>' + poster +
-                '<span class="wall-status ' + statusClass + '">' + statusLabel + '</span>' +
-                heart +
+                '<span class="wall-status ' + statusClass + '" title="' + escapeHtml(statusLabel) + '">' + escapeHtml(statusLabel) + '</span>' +
+                heart + progressHtml +
             '</div>' +
             '<div class="wall-title" title="' + title + '">' + title + '</div>' +
-            '<div class="wall-subline" title="' + escapeHtml(d.original_title || '') + '">' + (year ? year + ' · ' : '') + (d.original_title ? escapeHtml(d.original_title) : subline) + '</div>' +
+            '<div class="wall-subline" title="' + escapeHtml(d.original_title || '') + '">' + (year ? year + ' · ' : '') + subline + '</div>' +
             '</div>';
     }
 
@@ -282,9 +387,14 @@
             document.getElementById('cntSub').textContent = subCount;
             const st = r.stats || {};
             const sc = st.subscriptions || {};
+            const dlCount = _wallItems.filter(d => {
+                const s = subMap[d.tmdb_id];
+                return s && s.status === 'transferred';
+            }).length;
             document.getElementById('wallStatsText').textContent =
                 '待订阅 ' + (total - subCount) + ' 部 · 已订阅 ' + subCount +
-                ' 部 · 已完成入库 ' + (sc.completed || 0) + ' 部';
+                ' 部' + (dlCount ? ' · 下载中 ' + dlCount + ' 部' : '') +
+                ' · 已完成入库 ' + (sc.completed || 0) + ' 部';
             renderWall();
         } catch (e) {
             // 轮询静默失败

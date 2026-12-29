@@ -309,11 +309,54 @@ def subscription_process_run():
     return jsonify({'success': True, 'message': '订阅处理已在后台开始，稍后查看状态'})
 
 
+def _enrich_qb_status(data):
+    """为走 qBittorrent 下载的 MP 来源订阅补充实时下载状态"""
+    subs = data.get('subscriptions') or []
+    mp_targets = [
+        s for s in subs
+        if s.get('status') == 'transferred' and s.get('source') == 'mp' and s.get('magnet_hash')
+    ]
+    data['qb_configured'] = qbittorrent.is_configured()
+    if not mp_targets:
+        return
+    if not data['qb_configured']:
+        for s in mp_targets:
+            s['qb_status'] = {'state': 'unconfigured'}
+        return
+    hashes = list({str(s.get('magnet_hash') or '').lower() for s in mp_targets if s.get('magnet_hash')})
+    ok, info = qbittorrent.get_torrents_info(hashes=hashes)
+    if not ok:
+        for s in mp_targets:
+            s['qb_status'] = {'state': 'unknown', 'error': str(info)}
+        return
+    by_hash = {str(t.get('hash') or '').lower(): t for t in (info or []) if isinstance(t, dict)}
+    for s in mp_targets:
+        t = by_hash.get(str(s.get('magnet_hash') or '').lower())
+        if not t:
+            s['qb_status'] = {'state': 'missing', 'progress': 0.0, 'dlspeed': 0, 'eta': 0, 'size': 0}
+            continue
+        s['qb_status'] = {
+            'state': str(t.get('state') or ''),
+            'progress': float(t.get('progress') or 0),
+            'dlspeed': int(t.get('dlspeed') or 0),
+            'upspeed': int(t.get('upspeed') or 0),
+            'eta': int(t.get('eta') or 0),
+            'size': int(t.get('size') or 0),
+            'downloaded': int(t.get('downloaded') or 0),
+            'num_seeds': int(t.get('num_seeds') or 0),
+            'num_leechs': int(t.get('num_leechs') or 0),
+            'name': str(t.get('name') or ''),
+            'completion_on': int(t.get('completion_on') or 0),
+            'save_path': str(t.get('save_path') or ''),
+        }
+
+
 @bp.route('/subscriptions/overview', methods=['GET'])
 def subscription_overview():
     data = subscription.get_overview()
     for d in (data.get('discovery_items') or []):
         d['poster_url'] = f"/subscriptions/discovery/poster/{d.get('tmdb_id')}"
+    _enrich_qb_status(data)
     return jsonify({
         'success': True,
         'emby_configured': emby.is_configured(),

@@ -305,6 +305,48 @@
         return '<span class="badge sub-status-badge ' + (STATUS_CLASSES[s] || 'bg-secondary') + '">' + escapeHtml(fmtStatus(s)) + '</span>';
     }
 
+    function qbFmtBytes(bytes) {
+        const n = Number(bytes || 0);
+        if (!n || n <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let i = 0, v = n;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return v.toFixed(i >= 2 ? 1 : 0) + ' ' + units[i];
+    }
+    function qbFmtEta(sec) {
+        const n = Number(sec || 0);
+        if (n < 0 || n >= 8640000) return '';
+        if (n < 60) return n + '秒';
+        if (n < 3600) return Math.floor(n / 60) + '分钟';
+        if (n < 86400) return (n / 3600).toFixed(1) + '小时';
+        return (n / 86400).toFixed(1) + '天';
+    }
+    function qbStatusText(s) {
+        if (!s || s.status !== 'transferred' || s.source !== 'mp') return '';
+        const qb = s.qb_status || {};
+        const state = qb.state || '';
+        const pct = Math.max(0, Math.min(100, Math.round(Number(qb.progress || 0) * 100)));
+        if (!state) return '';
+        if (state === 'missing') return 'qB 无任务（可能已被删除）';
+        if (state === 'unconfigured') return '未配置 qBittorrent';
+        if (state === 'unknown') return 'qB 状态获取失败' + (qb.error ? '：' + qb.error : '');
+        if (state === 'error' || state === 'missingFiles') return 'qB 下载异常（' + state + '）';
+        if (['downloading', 'forcedDL', 'forcedMetaDL'].includes(state)) {
+            const eta = qbFmtEta(qb.eta);
+            return 'qB 下载中 ' + pct + '% · ' + qbFmtBytes(qb.dlspeed) + '/s' + (eta ? ' · 剩余 ' + eta : '');
+        }
+        if (state === 'metaDL') return 'qB 获取种子信息中';
+        if (state === 'stalledDL') return 'qB 等待资源 ' + pct + '% · 种子 ' + (qb.num_seeds || 0);
+        if (state === 'queuedDL') return 'qB 排队中 ' + pct + '%';
+        if (['checkingDL', 'checkingResumeData', 'checkingUP'].includes(state)) return 'qB 校验中 ' + pct + '%';
+        if (state === 'allocating') return 'qB 分配空间 ' + pct + '%';
+        if (state === 'moving') return 'qB 移动文件中';
+        if (['pausedDL', 'stoppedDL'].includes(state)) return 'qB 已暂停 ' + pct + '%';
+        if (['uploading', 'forcedUP', 'stalledUP', 'queuedUP'].includes(state)) return 'qB 下载完成 · 做种中';
+        if (['pausedUP', 'stoppedUP'].includes(state)) return 'qB 下载完成 · 等待整理入库';
+        return 'qB ' + state;
+    }
+
     var _manualResults = [];
 
     async function searchManualMovie() {
@@ -540,14 +582,18 @@
             tbody.innerHTML = subs.map(s => {
                 const title = escapeHtml(s.title || '');
                 const year = escapeHtml(s.year || '');
-                const candidate = s.candidate_title ? escapeHtml(s.candidate_title) + '<br><span class="text-muted small">' + escapeHtml(SOURCE_LABELS[s.candidate_source] || s.candidate_source || '') + '</span>' : '<span class="text-muted">-</span>';
+                const qbText = qbStatusText(s);
+                const candidate = s.candidate_title
+                    ? escapeHtml(s.candidate_title) + '<br><span class="text-muted small">' + escapeHtml(SOURCE_LABELS[s.candidate_source] || s.candidate_source || '') + '</span>' +
+                      (qbText ? '<div class="small mt-1 text-info">' + escapeHtml(qbText) + '</div>' : '')
+                    : '<span class="text-muted">-</span>';
                 const err = s.last_error ? '<span class="text-danger small">' + escapeHtml(s.last_error) + '</span>' : '<span class="text-muted">-</span>';
                 let ops = '';
                 if (s.status === 'pending' || s.status === 'waiting_release') {
                     ops = '<button class="btn btn-outline-primary btn-sm me-1" onclick="retrySub(' + s.id + ')">重试</button>' +
                           '<button class="btn btn-outline-danger btn-sm" onclick="cancelSub(' + s.id + ')">取消</button>';
                 } else if (s.status === 'transferred') {
-                    ops = '<span class="text-muted small">等待入库</span>';
+                    ops = '<span class="text-muted small">' + (s.source === 'mp' ? 'qB 下载' : '等待入库') + '</span>';
                 } else if (s.status === 'completed') {
                     ops = '<span class="text-success small">' + escapeHtml(s.completed_at || '') + '</span>';
                 }

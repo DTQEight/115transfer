@@ -121,6 +121,39 @@ def test_connection(url: str, api_key: str) -> Tuple[bool, str]:
     return True, f'qBittorrent {version} 连接成功'
 
 
+def get_torrents_info(hashes: Optional[list] = None,
+                      config: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any]:
+    """查询 qBittorrent 任务状态；hashes 为空时返回全部任务"""
+    cfg = config if config is not None else get_config()
+    base = str(cfg.get('url') or '').strip().rstrip('/')
+    key = get_api_key(cfg)
+    if not base or not key:
+        return False, '未配置 qBittorrent 地址或 API Key'
+    params: Dict[str, Any] = {}
+    if hashes:
+        cleaned = [str(h).strip().lower() for h in hashes if str(h).strip()]
+        if cleaned:
+            params['hashes'] = '|'.join(cleaned)
+    s = _session(key)
+    try:
+        resp = s.get(f'{base}/api/v2/torrents/info', params=params, timeout=8)
+    except requests.Timeout:
+        return False, '查询 qBittorrent 状态超时'
+    except Exception as e:
+        return False, f'查询 qBittorrent 状态失败: {e}'
+    finally:
+        s.close()
+    if resp.status_code in (401, 403):
+        return False, 'qBittorrent API Key 无效'
+    if resp.status_code != 200:
+        return False, f'qBittorrent 返回状态码 {resp.status_code}'
+    try:
+        data = resp.json()
+    except Exception:
+        return False, 'qBittorrent 返回非 JSON 内容'
+    return True, data if isinstance(data, list) else []
+
+
 def add_torrent_bytes(torrent_bytes: bytes, infohash: str = '', filename: str = '',
                       save_path: Optional[str] = None, tags: Optional[str] = None,
                       paused: bool = False, config: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:

@@ -1004,15 +1004,57 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
 
     targets = [_norm_text(sub.get('title') or ''), _norm_text(sub.get('original_title') or '')]
     targets = [t for t in targets if t]
+    # 自定义匹配规则：附加匹配关键词（别名）扩展片名匹配
+    for kw in (cfg.get('match_keywords') or []):
+        nkw = _norm_text(str(kw))
+        if nkw and nkw not in targets:
+            targets.append(nkw)
+    include_kws = [str(x).strip().lower() for x in (cfg.get('match_include_keywords') or []) if str(x).strip()]
+    exclude_kws = [str(x).strip().lower() for x in (cfg.get('match_exclude_keywords') or []) if str(x).strip()]
+    try:
+        min_size_gb = max(0.0, float(cfg.get('match_min_size_gb') or 0))
+    except (TypeError, ValueError):
+        min_size_gb = 0.0
+    try:
+        max_size_gb = max(0.0, float(cfg.get('match_max_size_gb') or 0))
+    except (TypeError, ValueError):
+        max_size_gb = 0.0
+    try:
+        min_seeders = max(0, int(cfg.get('match_min_seeders') or 0))
+    except (TypeError, ValueError):
+        min_seeders = 0
     prefer = [str(x).lower() for x in (cfg.get('prefer_resolutions') or ['2160p', '1080p', '720p'])]
     scored: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    rule_skipped = 0
     for c in uniq:
         title = str(c.get('title') or '')
-        low = (title + ' ' + str(c.get('description') or '')).lower()
+        desc = str(c.get('description') or '')
+        low = (title + ' ' + desc).lower()
         if any(b in low for b in _BAD_TITLE_KEYWORDS):
             continue
-        norm = _norm_text(title + ' ' + str(c.get('description') or ''))
+        if include_kws and not any(k in low for k in include_kws):
+            rule_skipped += 1
+            continue
+        if exclude_kws and any(k in low for k in exclude_kws):
+            rule_skipped += 1
+            continue
+        norm = _norm_text(title + ' ' + desc)
         if not any(t in norm for t in targets):
+            continue
+        if min_seeders > 0 and 'seeders' in c:
+            try:
+                cand_seeders = int(c.get('seeders') or 0)
+            except (TypeError, ValueError):
+                cand_seeders = 0
+            if cand_seeders < min_seeders:
+                rule_skipped += 1
+                continue
+        size_gb = _parse_size_gb(str(c.get('size') or '') + ' ' + title)
+        if min_size_gb > 0 and size_gb > 0 and size_gb < min_size_gb:
+            rule_skipped += 1
+            continue
+        if max_size_gb > 0 and size_gb > max_size_gb:
+            rule_skipped += 1
             continue
         res = _detect_resolution(title)
         if res in prefer:
@@ -1024,10 +1066,11 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
             src_score = len(_SOURCE_ORDER) - src_idx
         except ValueError:
             src_score = 0
-        size_gb = _parse_size_gb(str(c.get('size') or '') + ' ' + title)
         score = (res_score, src_score, size_gb, len(title))
         scored.append((score, dict(c)))
     if not scored:
+        if rule_skipped:
+            return None, len(uniq), f'匹配到资源但被自定义匹配规则过滤（{rule_skipped} 条）'
         return None, len(uniq), '未找到标题匹配的可用磁力资源'
     scored.sort(key=lambda x: x[0], reverse=True)
     import moviepilot

@@ -46,6 +46,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # 搜索来源与画质偏好
     'search_sources': ['local', 'bt0', 'remote', 'mp'],
     'prefer_resolutions': ['2160p', '1080p', '720p'],
+    # 自定义匹配规则
+    'match_keywords': [],
+    'match_include_keywords': [],
+    'match_exclude_keywords': [],
+    'match_min_size_gb': 0,
+    'match_max_size_gb': 0,
+    'match_min_seeders': 0,
     'auto_transfer': True,
     'save_dir_name': '订阅待整理',
     'save_dir_cid': '',

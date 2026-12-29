@@ -1,5 +1,6 @@
 """Emby 订阅域：占位发现库配置、同步、收藏订阅处理、订阅管理页。"""
 import os
+import re
 from typing import List, Optional, Tuple, Union
 
 from apscheduler.triggers.interval import IntervalTrigger
@@ -39,6 +40,29 @@ def _sub_clamp_int(name: str, default: int, lo: int, hi: int) -> int:
     except (TypeError, ValueError):
         v = default
     return max(lo, min(hi, v))
+
+
+def _sub_clamp_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(str(request.form.get(name, '')).strip() or default)
+    except (TypeError, ValueError):
+        v = default
+    if v != v or v in (float('inf'), float('-inf')):
+        v = default
+    return max(lo, min(hi, v))
+
+
+def _sub_rule_keywords(name: str, max_items: int = 30, max_len: int = 50) -> List[str]:
+    raw = request.form.get(name, '') or ''
+    parts = [x.strip() for x in re.split(r'[,，\n]+', str(raw)) if x.strip()]
+    out: List[str] = []
+    for p in parts:
+        p = p[:max_len]
+        if p not in out:
+            out.append(p)
+        if len(out) >= max_items:
+            break
+    return out
 
 
 @bp.route('/subscriptions')
@@ -119,6 +143,12 @@ def subscription_get_config():
         'lists': cfg.get('lists', []),
         'search_sources': [s for s in (cfg.get('search_sources') or []) if s in _SUB_SOURCES_ALLOWED] or ['local', 'bt0', 'remote', 'mp'],
         'prefer_resolutions': cfg.get('prefer_resolutions', []),
+        'match_keywords': cfg.get('match_keywords', []),
+        'match_include_keywords': cfg.get('match_include_keywords', []),
+        'match_exclude_keywords': cfg.get('match_exclude_keywords', []),
+        'match_min_size_gb': cfg.get('match_min_size_gb', 0),
+        'match_max_size_gb': cfg.get('match_max_size_gb', 0),
+        'match_min_seeders': cfg.get('match_min_seeders', 0),
         'auto_transfer': bool(cfg.get('auto_transfer', True)),
         'save_dir_name': cfg.get('save_dir_name', '订阅待整理'),
         'save_dir_cid': cfg.get('save_dir_cid', ''),
@@ -168,6 +198,14 @@ def subscription_set_config():
         prefer_res = list(emby.DEFAULT_CONFIG['prefer_resolutions'])
     real_library_ids = _sub_csv_list('real_library_ids')
     user_ids = _sub_csv_list('user_ids')
+    match_keywords = _sub_rule_keywords('match_keywords')
+    match_include = _sub_rule_keywords('match_include_keywords')
+    match_exclude = _sub_rule_keywords('match_exclude_keywords')
+    match_min_size = round(_sub_clamp_float('match_min_size_gb', 0.0, 0.0, 1000.0), 2)
+    match_max_size = round(_sub_clamp_float('match_max_size_gb', 0.0, 0.0, 1000.0), 2)
+    if match_max_size > 0 and match_min_size > match_max_size:
+        return jsonify({'success': False, 'message': '自定义匹配规则：最大体积不能小于最小体积'})
+    match_min_seeders = _sub_clamp_int('match_min_seeders', 0, 0, 100000)
     auto_transfer = _sub_form_bool('auto_transfer', True)
     save_dir_name = (request.form.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
     save_dir_cid = (request.form.get('save_dir_cid') or '').strip()
@@ -251,6 +289,12 @@ def subscription_set_config():
         cfg['lists'] = lists
         cfg['search_sources'] = sources
         cfg['prefer_resolutions'] = prefer_res
+        cfg['match_keywords'] = match_keywords
+        cfg['match_include_keywords'] = match_include
+        cfg['match_exclude_keywords'] = match_exclude
+        cfg['match_min_size_gb'] = match_min_size
+        cfg['match_max_size_gb'] = match_max_size
+        cfg['match_min_seeders'] = match_min_seeders
         cfg['auto_transfer'] = auto_transfer
         cfg['save_dir_name'] = save_dir_name
         cfg['save_dir_cid'] = save_dir_cid

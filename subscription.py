@@ -1219,6 +1219,197 @@ def process_pending(force: bool = False) -> Dict[str, Any]:
     return _run_sync_job('process', _process_pending_impl, force=force)
 
 
+# ==================== 手动搜索添加（老电影/冷门片） ====================
+
+def _get_real_tmdb_ids(cfg: Dict[str, Any], base_url: str, api_key: str,
+                       discover_lib_id: str) -> Tuple[Optional[set], Optional[str]]:
+    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id)
+    if err:
+        return None, err
+    if not real_lib_ids:
+        return set(), None
+    items, err = emby.get_library_items(base_url, api_key, real_lib_ids)
+    if err:
+        return None, err
+    ids = set()
+    for it in items:
+        tid = str(it.get('tmdb_id') or '').strip()
+        if tid.isdigit():
+            ids.add(int(tid))
+    return ids, None
+
+
+def search_tmdb_movies(query: str, year: str = '') -> List[Dict[str, Any]]:
+    """搜索 TMDB 电影（手动添加老电影入口）"""
+    q = str(query or '').strip()
+    if not q:
+        raise RuntimeError('请输入片名关键词')
+    params: Dict[str, Any] = {'query': q}
+    if str(year or '').strip().isdigit():
+        params['primary_release_year'] = int(str(year).strip())
+    data = _tmdb_get('/search/movie', params)
+    results = data.get('results') or []
+    real_ids: set = set()
+    cfg = emby.get_config()
+    if emby.is_configured(cfg):
+        base_url = (cfg.get('base_url') or '').strip()
+        api_key = emby.get_api_key(cfg)
+        discover_lib_id, err = emby.resolve_discover_library_id(cfg)
+        if not err and discover_lib_id:
+            ids, _e = _get_real_tmdb_ids(cfg, base_url, api_key, discover_lib_id)
+            if ids is not None:
+                real_ids = ids
+    with _db() as conn:
+        disc_map = {int(r['tmdb_id']): r['status']
+                    for r in conn.execute('SELECT tmdb_id, status FROM discovery_items')}
+        sub_map = {int(r['tmdb_id']): r['status']
+                   for r in conn.execute("SELECT tmdb_id, status FROM subscriptions WHERE status != 'cancelled'")}
+    out: List[Dict[str, Any]] = []
+    for r in results[:12]:
+        tid = r.get('id')
+        if not tid:
+            continue
+        tid_int = int(tid)
+        release_date = str(r.get('release_date') or '')
+        out.append({
+            'tmdb_id': tid_int,
+            'title': str(r.get('title') or r.get('original_title') or ''),
+            'original_title': str(r.get('original_title') or ''),
+            'year': release_date[:4],
+            'release_date': release_date,
+            'overview': str(r.get('overview') or ''),
+            'poster_path': str(r.get('poster_path') or ''),
+            'vote_average': r.get('vote_average') or 0,
+            'in_library': tid_int in real_ids,
+            'in_discovery': tid_int in disc_map,
+            'subscription_status': sub_map.get(tid_int, ''),
+        })
+    return out
+
+
+def add_manual_movie(tmdb_id: int, subscribe: bool = False) -> Dict[str, Any]:
+    """把手动搜索到的影片加入占位发现库；subscribe=True 时同时直接创建订阅"""
+    cfg = emby.get_config()
+    base_url = (cfg.get('base_url') or '').strip()
+    api_key = emby.get_api_key(cfg)
+    if not base_url or not api_key:
+        return {'success': False, 'message': '未配置 Emby 地址或 API Key'}
+    library_dir = str(cfg.get('library_dir') or '').strip()
+    if not library_dir:
+        return {'success': False, 'message': '未配置占位发现库目录'}
+    os.makedirs(library_dir, exist_ok=True)
+    discover_lib_id, err = emby.resolve_discover_library_id(cfg)
+    if err or not discover_lib_id:
+        return {'success': False, 'message': err or '未找到「待订阅」媒体库'}
+
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {'success': False, 'message': '无效的 TMDB ID'}
+    if tid <= 0:
+        return {'success': False, 'message': '无效的 TMDB ID'}
+
+    real_ids, real_err = _get_real_tmdb_ids(cfg, base_url, api_key, discover_lib_id)
+    if real_err:
+        return {'success': False, 'message': f'读取 Emby 媒体库失败: {real_err}'}
+    if real_ids and tid in real_ids:
+        return {'success': False, 'message': '该影片已在 Emby 真实媒体库中，无需订阅'}
+
+    try:
+        detail = _tmdb_get(f'/movie/{tid}', {'append_to_response': 'external_ids'})
+    except Exception as e:
+        return {'success': False, 'message': f'获取 TMDB 详情失败: {e}'}
+    release_date = str(detail.get('release_date') or '')
+    item = {
+        'tmdb_id': tid,
+        'title': str(detail.get('title') or detail.get('original_title') or '').strip(),
+        'original_title': str(detail.get('original_title') or '').strip(),
+        'year': release_date[:4],
+        'release_date': release_date,
+        'overview': str(detail.get('overview') or ''),
+        'poster_path': str(detail.get('poster_path') or ''),
+        'backdrop_path': str(detail.get('backdrop_path') or ''),
+        'vote_average': detail.get('vote_average') or 0,
+        'runtime': int(detail.get('runtime') or 0),
+        'genres': [g.get('name') for g in (detail.get('genres') or []) if g.get('name')],
+        'imdb_id': str(((detail.get('external_ids') or {}).get('imdb_id')) or ''),
+        'tagline': str(detail.get('tagline') or ''),
+    }
+    if not item['title']:
+        return {'success': False, 'message': 'TMDB 未返回影片标题'}
+
+    folder_name, changed = _write_placeholder(library_dir, item, cfg)
+    now = _now()
+    now_str = _fmt(now)
+    grace_days = int(cfg.get('release_grace_days') or 7)
+    created_sub = False
+    sub_id = 0
+    with _db() as conn:
+        existing = conn.execute('SELECT * FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
+        if existing and existing['folder_name'] and existing['folder_name'] != folder_name:
+            if _remove_placeholder(library_dir, existing['folder_name'] or ''):
+                changed = True
+        active_sub = conn.execute(
+            "SELECT * FROM subscriptions WHERE tmdb_id=? AND status != 'cancelled' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if subscribe and active_sub is None:
+            status, next_run = _initial_schedule(release_date, grace_days)
+            cur = conn.execute(
+                'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
+                'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+                (tid, item['title'], item['original_title'], item['year'], release_date, status,
+                 'manual', '', next_run, now_str, now_str),
+            )
+            sub_id = int(cur.lastrowid)
+            _add_event(conn, sub_id, tid, 'created',
+                       f'手动添加订阅「{item["title"]}」({item["year"]})')
+            active_sub = {'status': status}
+            created_sub = True
+        disc_status = 'subscribed' if active_sub is not None else 'active'
+        if existing is None:
+            conn.execute(
+                'INSERT INTO discovery_items(tmdb_id, title, original_title, year, release_date, '
+                'folder_name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (tid, item['title'], item['original_title'], item['year'], release_date,
+                 folder_name, disc_status, now_str, now_str),
+            )
+        else:
+            conn.execute(
+                'UPDATE discovery_items SET title=?, original_title=?, year=?, release_date=?, '
+                'folder_name=?, status=?, updated_at=? WHERE tmdb_id=?',
+                (item['title'], item['original_title'], item['year'], release_date,
+                 folder_name, disc_status, now_str, tid),
+            )
+
+    ok, refresh_msg = emby.refresh_library(base_url, api_key)
+    if not ok:
+        logger.warning(f'[订阅手动添加] 触发 Emby 刷新失败: {refresh_msg}')
+    if created_sub:
+        _trigger_async('process', force=False)
+
+    if subscribe:
+        if created_sub:
+            tip = '已创建订阅并加入「待订阅」海报墙，正在后台搜索资源'
+        else:
+            tip = '该影片已存在订阅，占位条目已确保生成'
+    else:
+        tip = '已加入 Emby「待订阅」海报墙，在 Emby 中点击 ♥ 收藏即可创建订阅'
+    logger.info(f'[订阅手动添加] tmdb_id={tid}「{item["title"]}」mode={"subscribe" if subscribe else "discover"}')
+    return {
+        'success': True,
+        'message': tip,
+        'tmdb_id': tid,
+        'title': item['title'],
+        'year': item['year'],
+        'folder_name': folder_name,
+        'subscription_id': sub_id,
+        'created_subscription': created_sub,
+        'emby_refresh': refresh_msg,
+    }
+
+
 # ==================== 手动操作与查询 ====================
 
 def cancel_subscription(sub_id: int) -> Dict[str, Any]:

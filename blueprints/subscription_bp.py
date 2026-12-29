@@ -215,6 +215,41 @@ def subscription_overview():
     })
 
 
+@bp.route('/subscriptions/tmdb/search', methods=['GET'])
+def subscription_tmdb_search():
+    """手动搜索 TMDB 电影（老电影/冷门片）"""
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'})
+    query = (request.args.get('query') or '').strip()
+    year = (request.args.get('year') or '').strip()
+    if not query:
+        return jsonify({'success': False, 'message': '请输入片名关键词'})
+    try:
+        results = subscription.search_tmdb_movies(query, year)
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)})
+    for r in results:
+        p = str(r.get('poster_path') or '').lstrip('/')
+        r['poster_url'] = f'/poster?f={p}&size=w342' if p else ''
+    return jsonify({'success': True, 'results': results})
+
+
+@bp.route('/subscriptions/manual/add', methods=['POST'])
+def subscription_manual_add():
+    """把手动搜索到的影片加入占位发现库，或直接创建订阅"""
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'}), 400
+    try:
+        tmdb_id = int((request.form.get('tmdb_id') or '').strip())
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '无效的 TMDB ID'}), 400
+    mode = (request.form.get('mode') or 'discover').strip().lower()
+    subscribe = (mode == 'subscribe')
+    result = subscription.add_manual_movie(tmdb_id, subscribe=subscribe)
+    status = 200 if result.get('success') else 400
+    return jsonify(result), status
+
+
 @bp.route('/subscriptions/<int:sub_id>/cancel', methods=['POST'])
 def subscription_cancel(sub_id: int):
     result = subscription.cancel_subscription(sub_id)

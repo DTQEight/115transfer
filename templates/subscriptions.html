@@ -47,6 +47,19 @@
 </div>
 
 <div class="card mb-3">
+    <div class="card-header"><i class="bi bi-search me-2"></i>手动搜索添加影片（老电影 / 冷门片）</div>
+    <div class="card-body">
+        <div class="input-group input-group-sm" style="max-width:720px;">
+            <input type="text" class="form-control" id="manualMovieQuery" placeholder="输入片名，例如：肖申克的救赎" autocomplete="off" onkeydown="if(event.key==='Enter'){searchManualMovie();}">
+            <input type="text" class="form-control" id="manualMovieYear" placeholder="年份（可选）" style="max-width:130px;" autocomplete="off" onkeydown="if(event.key==='Enter'){searchManualMovie();}">
+            <button class="btn btn-primary" type="button" onclick="searchManualMovie()"><i class="bi bi-search me-1"></i>搜索 TMDB</button>
+        </div>
+        <div class="form-text" id="manualSearchStatus">任意未入库影片都可搜索：先「加入待订阅库」再回 Emby 收藏，或直接点「直接订阅」立即开始自动搜链。</div>
+        <div id="manualResults" class="row g-2 mt-1"></div>
+    </div>
+</div>
+
+<div class="card mb-3">
     <div class="card-header d-flex justify-content-between align-items-center" style="cursor:pointer;" data-bs-toggle="collapse" data-bs-target="#subConfigCollapse">
         <span><i class="bi bi-gear me-2"></i>配置</span>
         <i class="bi bi-chevron-down"></i>
@@ -247,6 +260,70 @@
     function fmtStatus(s) { return STATUS_LABELS[s] || s || '-'; }
     function subBadge(s) {
         return '<span class="badge sub-status-badge ' + (STATUS_CLASSES[s] || 'bg-secondary') + '">' + escapeHtml(fmtStatus(s)) + '</span>';
+    }
+
+    var _manualResults = [];
+
+    async function searchManualMovie() {
+        const q = document.getElementById('manualMovieQuery').value.trim();
+        const year = document.getElementById('manualMovieYear').value.trim();
+        const statusEl = document.getElementById('manualSearchStatus');
+        const box = document.getElementById('manualResults');
+        if (!q) { showToast('请输入片名关键词', 'warning'); return; }
+        statusEl.textContent = '正在搜索 TMDB...';
+        try {
+            const resp = await apiFetch('/subscriptions/tmdb/search?query=' + encodeURIComponent(q) + '&year=' + encodeURIComponent(year));
+            const r = await resp.json();
+            if (!r.success) { statusEl.textContent = r.message || '搜索失败'; box.innerHTML = ''; return; }
+            _manualResults = r.results || [];
+            statusEl.textContent = '共找到 ' + _manualResults.length + ' 条结果';
+            if (!_manualResults.length) { box.innerHTML = '<div class="text-muted small">未找到匹配影片，可尝试只输入片名或换一个关键词</div>'; return; }
+            box.innerHTML = _manualResults.map(m => {
+                const poster = m.poster_url ? '<img src="' + escapeHtml(m.poster_url) + '" alt="" style="width:64px;height:96px;object-fit:cover;border-radius:4px;background:#222;flex:0 0 auto;">' : '<div style="width:64px;height:96px;border-radius:4px;background:#333;flex:0 0 auto;"></div>';
+                let badges = '';
+                if (m.in_library) badges += '<span class="badge bg-success me-1">已在 Emby 媒体库</span>';
+                if (m.subscription_status) badges += '<span class="badge ' + (STATUS_CLASSES[m.subscription_status] || 'bg-secondary') + ' me-1">订阅：' + escapeHtml(fmtStatus(m.subscription_status)) + '</span>';
+                if (m.in_discovery && !m.subscription_status) badges += '<span class="badge bg-info text-dark me-1">已在待订阅库</span>';
+                let buttons = '';
+                if (!m.in_library) {
+                    if (!m.in_discovery) buttons += '<button class="btn btn-outline-primary btn-sm me-1" type="button" onclick="addManualMovie(' + m.tmdb_id + ',\'discover\')">加入待订阅库</button>';
+                    if (!m.subscription_status) buttons += '<button class="btn btn-success btn-sm" type="button" onclick="addManualMovie(' + m.tmdb_id + ',\'subscribe\')">直接订阅</button>';
+                }
+                const overview = escapeHtml((m.overview || '').slice(0, 90)) + ((m.overview || '').length > 90 ? '...' : '');
+                return '<div class="col-12 col-xl-6"><div class="border rounded p-2 h-100 d-flex gap-2">' + poster +
+                    '<div class="flex-grow-1 min-width-0">' +
+                    '<div class="d-flex justify-content-between align-items-start gap-2">' +
+                    '<div class="fw-medium">' + escapeHtml(m.title || '') + ' <span class="text-muted small">' + escapeHtml(m.year || '') + ' · TMDB:' + m.tmdb_id + '</span></div>' +
+                    '<div class="text-warning small text-nowrap">★ ' + Number(m.vote_average || 0).toFixed(1) + '</div></div>' +
+                    (m.original_title ? '<div class="text-muted small">' + escapeHtml(m.original_title) + '</div>' : '') +
+                    '<div class="text-muted small mb-1" style="line-height:1.4;">' + overview + '</div>' +
+                    '<div class="mb-1">' + badges + '</div>' +
+                    '<div>' + buttons + '</div>' +
+                    '</div></div></div>';
+            }).join('');
+        } catch (e) {
+            statusEl.textContent = '搜索失败: ' + e.message;
+        }
+    }
+
+    async function addManualMovie(tmdbId, mode) {
+        const statusEl = document.getElementById('manualSearchStatus');
+        statusEl.textContent = mode === 'subscribe' ? '正在创建订阅...' : '正在加入待订阅库...';
+        try {
+            const resp = await apiFetch('/subscriptions/manual/add', {
+                method: 'POST',
+                body: 'tmdb_id=' + encodeURIComponent(tmdbId) + '&mode=' + encodeURIComponent(mode)
+            });
+            const r = await resp.json();
+            showToast(r.message || (r.success ? '操作成功' : '操作失败'), r.success ? 'success' : 'danger');
+            statusEl.textContent = r.message || '';
+            await loadOverview();
+            if (document.getElementById('manualMovieQuery').value.trim()) {
+                await searchManualMovie();
+            }
+        } catch (e) {
+            showToast('操作失败: ' + e.message, 'danger');
+        }
     }
 
     async function loadSubConfig() {

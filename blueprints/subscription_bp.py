@@ -5,13 +5,14 @@ from apscheduler.triggers.interval import IntervalTrigger
 from flask import Blueprint, Response, jsonify, render_template, request
 
 import emby
+import moviepilot
 import subscription
 from core import *
 
 bp = Blueprint('subscription', __name__)
 
 _SUB_LISTS_ALLOWED = ('trending', 'popular', 'upcoming', 'now_playing', 'top_rated')
-_SUB_SOURCES_ALLOWED = ('local', 'bt0', 'grab4k', 'remote')
+_SUB_SOURCES_ALLOWED = ('local', 'bt0', 'grab4k', 'remote', 'mp')
 _SUB_RES_ALLOWED = ('2160p', '1080p', '720p', '480p')
 
 
@@ -53,6 +54,8 @@ def subscription_get_config():
         tmdb_configured = bool(get_tmdb_api_key())
     except Exception:
         pass
+    mp_cfg = moviepilot.get_config()
+    mp_token = moviepilot.get_api_token(mp_cfg)
     return jsonify({
         'success': True,
         'base_url': cfg.get('base_url', ''),
@@ -60,6 +63,12 @@ def subscription_get_config():
         'has_api_key': bool(api_key),
         'configured': emby.is_configured(cfg),
         'tmdb_configured': tmdb_configured,
+        'mp_base_url': mp_cfg.get('base_url', ''),
+        'mp_api_token_masked': ('****' + mp_token[-4:]) if mp_token else '',
+        'mp_has_api_token': bool(mp_token),
+        'mp_enabled': bool(mp_cfg.get('enabled')),
+        'mp_proxy_url': mp_cfg.get('proxy_url', ''),
+        'mp_timeout': mp_cfg.get('timeout', 120),
         'discover_library_name': cfg.get('discover_library_name', '待订阅'),
         'discover_library_id': cfg.get('discover_library_id', ''),
         'real_library_ids': cfg.get('real_library_ids', []),
@@ -128,6 +137,36 @@ def subscription_set_config():
     process_minutes = _sub_clamp_int('process_interval_minutes', 5, 1, 1440)
     grace_days = _sub_clamp_int('release_grace_days', 7, 0, 60)
 
+    # MoviePilot PT 搜索配置
+    mp_base_url = (request.form.get('mp_base_url') or '').strip().rstrip('/')
+    mp_token_input = (request.form.get('mp_api_token') or '').strip()
+    mp_token_unchanged = (not mp_token_input) or mp_token_input.startswith('****')
+    mp_enabled = _sub_form_bool('mp_enabled', False)
+    mp_proxy_url = (request.form.get('mp_proxy_url') or '').strip()
+    mp_timeout = _sub_clamp_int('mp_timeout', 120, 15, 300)
+    mp_msg = ''
+    if mp_enabled:
+        if not mp_base_url:
+            return jsonify({'success': False, 'message': '启用 MoviePilot 搜索时请填写 MoviePilot 地址'})
+        mp_token_for_test = (moviepilot.get_api_token(moviepilot.get_config())
+                             if mp_token_unchanged else mp_token_input)
+        if not mp_token_for_test:
+            return jsonify({'success': False, 'message': '启用 MoviePilot 搜索时请填写 API Token'})
+        mp_ok, mp_test_msg = moviepilot.test_connection(mp_base_url, mp_token_for_test)
+        if not mp_ok:
+            return jsonify({'success': False, 'message': f'MoviePilot 连接测试失败: {mp_test_msg}'})
+        mp_msg = f'；{mp_test_msg}'
+
+    def _update_mp(mcfg):
+        mcfg['base_url'] = mp_base_url
+        if not mp_token_unchanged:
+            mcfg['api_token'] = moviepilot.encrypt_api_token(mp_token_input)
+        mcfg['enabled'] = mp_enabled
+        mcfg['proxy_url'] = mp_proxy_url
+        mcfg['timeout'] = mp_timeout
+
+    moviepilot.update_config(_update_mp)
+
     def _update(cfg):
         cfg['base_url'] = base_url
         if not key_unchanged:
@@ -163,7 +202,7 @@ def subscription_set_config():
             note = f'；已定位媒体库「{discover_library_name}」'
         else:
             note = f'；注意：{lib_err}'
-    return jsonify({'success': True, 'message': f'配置保存成功。{test_msg}{note}'})
+    return jsonify({'success': True, 'message': f'配置保存成功。{test_msg}{note}{mp_msg}'})
 
 
 @bp.route('/subscriptions/emby/libraries', methods=['GET'])

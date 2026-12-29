@@ -64,7 +64,7 @@ _LIST_SPECS = {
     'now_playing': ('/movie/now_playing', 1),
     'top_rated': ('/movie/top_rated', 1),
 }
-_SOURCE_ORDER = ['grab4k', 'bt0', 'local', 'remote']
+_SOURCE_ORDER = ['grab4k', 'mp', 'bt0', 'local', 'remote']
 _BAD_TITLE_KEYWORDS = (
     '预告', '花絮', '幕后', '解说', '枪版', '抢先', '偷拍',
     'trailer', 'teaser', 'featurette', 'hdcam', 'camrip', 'hdts', 'telesync',
@@ -923,6 +923,35 @@ def _search_one_source(source: str, keyword: str) -> List[Dict[str, Any]]:
                         'size': str(r.get('size') or ''),
                         'year': str(r.get('year') or ''),
                     })
+        elif source == 'mp':
+            import moviepilot
+            if not moviepilot.is_configured():
+                return []
+            for ti in moviepilot.search_title(keyword, mtype='movie', page=1):
+                title = str(ti.get('title') or '').strip()
+                if not title:
+                    continue
+                size_gb = 0.0
+                try:
+                    size_gb = float(ti.get('size') or 0) / (1024 ** 3)
+                except (TypeError, ValueError):
+                    size_gb = 0.0
+                out.append({
+                    'title': title,
+                    'description': str(ti.get('description') or ''),
+                    'magnet': '',
+                    'source': 'mp',
+                    'size': f'{size_gb:.2f} GB' if size_gb > 0 else '',
+                    'year': '',
+                    'needs_magnet': True,
+                    'enclosure': str(ti.get('enclosure') or ''),
+                    'page_url': str(ti.get('page_url') or ''),
+                    'site_name': str(ti.get('site_name') or ''),
+                    'seeders': int(ti.get('seeders') or 0),
+                    'site_cookie': str(ti.get('site_cookie') or ''),
+                    'site_ua': str(ti.get('site_ua') or ''),
+                    'site_proxy': bool(ti.get('site_proxy')),
+                })
         elif source == 'remote':
             import baidu_forum
             res = baidu_forum.search(keyword, page=1)
@@ -972,9 +1001,12 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
     uniq: List[Dict[str, Any]] = []
     for c in raw:
         magnet = (c.get('magnet') or '').strip()
-        if not magnet:
+        if not magnet and not c.get('needs_magnet'):
             continue
-        h = _extract_infohash(magnet)
+        if magnet:
+            h = _extract_infohash(magnet)
+        else:
+            h = 'mp:' + str(c.get('page_url') or c.get('title') or '')
         if h in seen:
             continue
         seen.add(h)
@@ -983,14 +1015,13 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
     targets = [_norm_text(sub.get('title') or ''), _norm_text(sub.get('original_title') or '')]
     targets = [t for t in targets if t]
     prefer = [str(x).lower() for x in (cfg.get('prefer_resolutions') or ['2160p', '1080p', '720p'])]
-    best = None
-    best_score = None
+    scored: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
     for c in uniq:
         title = str(c.get('title') or '')
-        low = title.lower()
+        low = (title + ' ' + str(c.get('description') or '')).lower()
         if any(b in low for b in _BAD_TITLE_KEYWORDS):
             continue
-        norm = _norm_text(title)
+        norm = _norm_text(title + ' ' + str(c.get('description') or ''))
         if not any(t in norm for t in targets):
             continue
         res = _detect_resolution(title)
@@ -1005,13 +1036,26 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
             src_score = 0
         size_gb = _parse_size_gb(str(c.get('size') or '') + ' ' + title)
         score = (res_score, src_score, size_gb, len(title))
-        if best_score is None or score > best_score:
-            best_score = score
-            best = dict(c)
-            best['_score'] = score
-    if best is None:
+        scored.append((score, dict(c)))
+    if not scored:
         return None, len(uniq), '未找到标题匹配的可用磁力资源'
-    return best, len(uniq), ''
+    scored.sort(key=lambda x: x[0], reverse=True)
+    import moviepilot
+    for score, cand in scored:
+        if cand.get('magnet'):
+            cand['_score'] = score
+            return cand, len(uniq), ''
+        if cand.get('needs_magnet'):
+            try:
+                magnet = moviepilot.resolve_magnet(cand)
+            except Exception as e:
+                logger.warning(f'[订阅搜索] PT 种子转磁力失败: {e}')
+                magnet = ''
+            if magnet:
+                cand['magnet'] = magnet
+                cand['_score'] = score
+                return cand, len(uniq), ''
+    return None, len(uniq), '匹配到 PT 资源但种子转磁力失败'
 
 
 def _get_save_dir(cfg: Dict[str, Any]) -> Optional[str]:

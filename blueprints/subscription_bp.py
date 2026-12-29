@@ -314,7 +314,7 @@ def _enrich_qb_status(data):
     subs = data.get('subscriptions') or []
     mp_targets = [
         s for s in subs
-        if s.get('status') == 'transferred' and s.get('source') == 'mp' and s.get('magnet_hash')
+        if s.get('status') == 'transferred' and s.get('candidate_source') == 'mp' and s.get('magnet_hash')
     ]
     data['qb_configured'] = qbittorrent.is_configured()
     if not mp_targets:

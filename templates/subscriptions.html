@@ -304,7 +304,7 @@
                 statusLabel = '待上映'; statusClass = 'st-wait';
                 heart = '<button class="wall-heart active" type="button" title="取消订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
             } else if (sub.status === 'transferred') {
-                if (sub.source === 'mp') {
+                if (sub.candidate_source === 'mp') {
                     const qi = qbCardInfo(sub);
                     statusLabel = qi.label; statusClass = qi.cls;
                     if (qi.detail) detailOverride = qi.detail;

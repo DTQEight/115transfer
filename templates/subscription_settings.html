@@ -322,7 +322,7 @@
         return (n / 86400).toFixed(1) + '天';
     }
     function qbStatusText(s) {
-        if (!s || s.status !== 'transferred' || s.source !== 'mp') return '';
+        if (!s || s.status !== 'transferred' || s.candidate_source !== 'mp') return '';
         const qb = s.qb_status || {};
         const state = qb.state || '';
         const pct = Math.max(0, Math.min(100, Math.round(Number(qb.progress || 0) * 100)));
@@ -593,7 +593,7 @@
                     ops = '<button class="btn btn-outline-primary btn-sm me-1" onclick="retrySub(' + s.id + ')">重试</button>' +
                           '<button class="btn btn-outline-danger btn-sm" onclick="cancelSub(' + s.id + ')">取消</button>';
                 } else if (s.status === 'transferred') {
-                    ops = '<span class="text-muted small">' + (s.source === 'mp' ? 'qB 下载' : '等待入库') + '</span>';
+                    ops = '<span class="text-muted small">' + (s.candidate_source === 'mp' ? 'qB 下载' : '等待入库') + '</span>';
                 } else if (s.status === 'completed') {
                     ops = '<span class="text-success small">' + escapeHtml(s.completed_at || '') + '</span>';
                 }

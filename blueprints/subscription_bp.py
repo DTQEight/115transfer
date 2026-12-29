@@ -1,8 +1,9 @@
 """Emby 订阅域：占位发现库配置、同步、收藏订阅处理、订阅管理页。"""
+import os
 from typing import List, Optional, Tuple, Union
 
 from apscheduler.triggers.interval import IntervalTrigger
-from flask import Blueprint, Response, jsonify, render_template, request
+from flask import Blueprint, Response, abort, jsonify, render_template, request, send_file
 
 import emby
 import moviepilot
@@ -43,6 +44,36 @@ def _sub_clamp_int(name: str, default: int, lo: int, hi: int) -> int:
 @bp.route('/subscriptions')
 def subscriptions_page():
     return render_template('subscriptions.html', version=VERSION)
+
+
+@bp.route('/subscriptions/settings')
+def subscriptions_settings_page():
+    return render_template('subscription_settings.html', version=VERSION)
+
+
+@bp.route('/subscriptions/discovery/poster/<int:tmdb_id>')
+def subscription_discovery_poster(tmdb_id: int):
+    """返回占位发现条目的本地海报图片"""
+    path = subscription.get_discovery_poster_path(tmdb_id)
+    if not path:
+        abort(404)
+    ext = os.path.splitext(path)[1].lower()
+    mimetype = 'image/png' if ext == '.png' else 'image/jpeg'
+    return send_file(path, mimetype=mimetype, max_age=86400)
+
+
+@bp.route('/subscriptions/wall/subscribe', methods=['POST'])
+def subscription_wall_subscribe():
+    """海报墙点击 ♥ 直接创建订阅"""
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先在设置页完成 Emby 配置'}), 400
+    try:
+        tmdb_id = int((request.form.get('tmdb_id') or '').strip())
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '无效的 TMDB ID'}), 400
+    result = subscription.subscribe_discovery_item(tmdb_id)
+    status = 200 if result.get('success') else 400
+    return jsonify(result), status
 
 
 @bp.route('/subscriptions/config', methods=['GET'])
@@ -281,6 +312,8 @@ def subscription_process_run():
 @bp.route('/subscriptions/overview', methods=['GET'])
 def subscription_overview():
     data = subscription.get_overview()
+    for d in (data.get('discovery_items') or []):
+        d['poster_url'] = f"/subscriptions/discovery/poster/{d.get('tmdb_id')}"
     return jsonify({
         'success': True,
         'emby_configured': emby.is_configured(),

@@ -1,0 +1,640 @@
+{% extends "base.html" %}
+
+{% block title %}订阅设置 - Emby 海报墙订阅 - 115Transfer{% endblock %}
+
+{% block extra_style %}
+    .sub-poster { width: 42px; height: 60px; object-fit: cover; border-radius: 4px; background: #222; }
+    .sub-status-badge { font-size: .75rem; }
+    .sub-event-list { max-height: 320px; overflow-y: auto; font-size: .82rem; }
+    .sub-check-list { max-height: 160px; overflow-y: auto; border: 1px solid var(--bs-border-color, #dee2e6); border-radius: 6px; padding: 8px 10px; }
+    .sub-status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
+    .sub-job-running { background: #ffc107; animation: subPulse 1s infinite; }
+    .sub-job-idle { background: #6c757d; }
+    @keyframes subPulse { 0% { opacity: 1; } 50% { opacity: .35; } 100% { opacity: 1; } }
+{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+    <div class="d-flex align-items-center gap-2">
+        <a href="/subscriptions" class="btn btn-outline-secondary btn-sm" title="返回海报墙"><i class="bi bi-arrow-left"></i></a>
+        <div>
+            <h4 class="mb-1"><i class="bi bi-gear me-2"></i>订阅设置</h4>
+            <div class="text-muted small">Emby / MoviePilot / qBittorrent 配置、占位发现库、订阅任务与活动记录</div>
+        </div>
+    </div>
+    <div class="d-flex gap-2">
+        <button class="btn btn-outline-primary btn-sm" onclick="syncDiscovery()"><i class="bi bi-arrow-repeat me-1"></i>同步占位库</button>
+        <button class="btn btn-outline-primary btn-sm" onclick="syncFavorites()"><i class="bi bi-heart me-1"></i>同步收藏</button>
+        <button class="btn btn-outline-success btn-sm" onclick="runProcess(true)"><i class="bi bi-lightning-charge me-1"></i>立即处理订阅</button>
+        <button class="btn btn-outline-secondary btn-sm" onclick="refreshAll()"><i class="bi bi-arrow-clockwise"></i></button>
+    </div>
+</div>
+
+<div id="subStatusBar" class="card mb-3">
+    <div class="card-body py-3">
+        <div class="row g-2 align-items-center">
+            <div class="col-12 col-lg-6">
+                <span id="subConfigBadge" class="badge bg-secondary me-2">加载中</span>
+                <span id="subTmdbBadge" class="badge bg-secondary me-2">TMDB</span>
+                <span id="subStatsText" class="text-muted small"></span>
+            </div>
+            <div class="col-12 col-lg-6">
+                <div class="d-flex flex-wrap gap-3 small">
+                    <span><span id="dotDiscovery" class="sub-status-dot sub-job-idle"></span>占位库：<span id="statusDiscovery">-</span></span>
+                    <span><span id="dotFavorites" class="sub-status-dot sub-job-idle"></span>收藏：<span id="statusFavorites">-</span></span>
+                    <span><span id="dotProcess" class="sub-status-dot sub-job-idle"></span>处理：<span id="statusProcess">-</span></span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-header d-flex justify-content-between align-items-center" style="cursor:pointer;" data-bs-toggle="collapse" data-bs-target="#subConfigCollapse">
+        <span><i class="bi bi-sliders me-2"></i>基础配置与搜索来源</span>
+        <i class="bi bi-chevron-down"></i>
+    </div>
+    <div class="collapse show" id="subConfigCollapse">
+        <div class="card-body">
+            <div class="alert alert-info small mb-3">
+                1. 在 Emby 中新建一个电影类型媒体库，名称默认「待订阅」，目录指向与下方「占位库目录」相同的目录（115transfer 容器与 Emby 容器需要挂载同一个宿主机目录）。<br>
+                2. 在本页保存配置并点击「同步占位库」，Emby 扫描完成后，「待订阅」媒体库里会出现尚未入库影片的海报墙。<br>
+                3. 在 Emby 中点击影片的 ♥ 收藏：后台会创建订阅并自动搜链转存 115；影片出现在真实媒体库后，占位条目会自动移除。
+            </div>
+            <form id="subConfigForm" onsubmit="return false;">
+                <div class="row g-3">
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small">Emby 地址</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgBaseUrl" placeholder="如 http://192.168.31.52:8096">
+                    </div>
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small">Emby API Key</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgApiKey" placeholder="Emby 控制台 → 高级 → API 密钥，已保存时显示掩码" autocomplete="off">
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small">占位媒体库名称</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgDiscoverName" value="待订阅">
+                        <div class="form-text">Emby 中新建的媒体库名称</div>
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small">占位库 ID（可留空自动匹配）</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgDiscoverId" placeholder="保存后自动按名称查找">
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small">占位库目录（115transfer 内路径）</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgLibraryDir" placeholder="/app/data/discover_library">
+                        <div class="form-text">需映射到 Emby 同一目录</div>
+                    </div>
+                    <div class="col-12 col-md-8">
+                        <label class="form-label small">占位视频地址（Emby 可访问）</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgPlaceholderUrl" placeholder="留空使用默认地址">
+                        <div class="form-text" id="placeholderHint"></div>
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small">占位影片上限（10~500）</label>
+                        <input type="number" class="form-control form-control-sm" id="cfgMaxItems" value="120" min="10" max="500">
+                    </div>
+
+                    <div class="col-12">
+                        <label class="form-label small mb-1">真实媒体库（勾选除「待订阅」外的库用于排除已入库影片，留空则自动使用其余全部库）</label>
+                        <div class="d-flex gap-2 mb-2">
+                            <button type="button" class="btn btn-sm btn-outline-primary" onclick="fetchEmbyLibraries()"><i class="bi bi-download me-1"></i>从 Emby 获取媒体库</button>
+                            <span class="text-muted small align-self-center" id="libListStatus"></span>
+                        </div>
+                        <div id="realLibList" class="sub-check-list"><div class="text-muted small">点击上方按钮获取媒体库列表</div></div>
+                    </div>
+
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small d-block">发现列表（TMDB）</label>
+                        <div id="cfgLists" class="d-flex flex-wrap gap-3">
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-list-cb" value="trending" checked>热门趋势</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-list-cb" value="popular" checked>热门</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-list-cb" value="upcoming" checked>即将上映</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-list-cb" value="now_playing" checked>正在热映</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-list-cb" value="top_rated" checked>高分</label>
+                        </div>
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small d-block">搜索来源</label>
+                        <div id="cfgSources" class="d-flex flex-wrap gap-3">
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-source-cb" value="local" checked>本地库</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-source-cb" value="bt0" checked>2bt0</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-source-cb" value="grab4k" checked>Grab4K</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-source-cb" value="mp">MoviePilot PT</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-source-cb" value="remote">论坛实时</label>
+                        </div>
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small d-block">清晰度优先级（从左到右）</label>
+                        <div id="cfgRes" class="d-flex flex-wrap gap-3">
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-res-cb" value="2160p" checked>2160p/4K</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-res-cb" value="1080p" checked>1080p</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-res-cb" value="720p" checked>720p</label>
+                            <label class="form-check-label small"><input type="checkbox" class="form-check-input me-1 sub-res-cb" value="480p">480p</label>
+                        </div>
+                    </div>
+
+                    <div class="col-12">
+                        <hr class="my-2">
+                        <div class="row g-2 align-items-end">
+                            <div class="col-12 col-md-4">
+                                <label class="form-label small">MoviePilot 地址</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgMpBaseUrl" placeholder="如 http://192.168.31.52:3001">
+                                <div class="form-text">MoviePilot v2/v3 API 端口（默认 3001）</div>
+                            </div>
+                            <div class="col-12 col-md-4">
+                                <label class="form-label small">MoviePilot API Token</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgMpToken" placeholder="MoviePilot 设置 → 安全 → API 密钥，已保存时显示掩码" autocomplete="off">
+                            </div>
+                            <div class="col-12 col-md-2">
+                                <label class="form-label small">种子拉取代理（可选）</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgMpProxy" placeholder="留空用容器代理">
+                            </div>
+                            <div class="col-12 col-md-2">
+                                <label class="form-label small">搜索超时（秒）</label>
+                                <input type="number" class="form-control form-control-sm" id="cfgMpTimeout" value="120" min="15" max="300">
+                            </div>
+                            <div class="col-12">
+                                <div class="form-check">
+                                    <input class="form-check-input" type="checkbox" id="cfgMpEnabled">
+                                    <label class="form-check-label small" for="cfgMpEnabled">启用 MoviePilot PT 站点搜索（使用 MoviePilot 中已添加的 PT 站点，需要同时勾选上方搜索来源里的「MoviePilot PT」）</label>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-12">
+                        <div class="row g-2 align-items-end">
+                            <div class="col-12 col-md-4">
+                                <label class="form-label small">qBittorrent 地址（PT 种子直接下载到 qB）</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbUrl" placeholder="如 http://192.168.31.52:8091">
+                            </div>
+                            <div class="col-12 col-md-4">
+                                <label class="form-label small">qBittorrent API Key</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbKey" placeholder="qB 设置 → WebUI → API 密钥，已保存时显示掩码" autocomplete="off">
+                            </div>
+                            <div class="col-12 col-md-2">
+                                <label class="form-label small">qB 下载保存目录</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbSavePath" value="/HDD4/Download">
+                            </div>
+                            <div class="col-12 col-md-2">
+                                <label class="form-label small">qB 标签</label>
+                                <input type="text" class="form-control form-control-sm" id="cfgQbTags" value="订阅">
+                            </div>
+                            <div class="col-12">
+                                <div class="form-text">MoviePilot PT 来源命中后会直接提交种子到 qBittorrent 下载；保存目录需在 MoviePilot 下载目录监控范围内（如电影目录 /HDD4/Download），下载完成后由 MoviePilot 自动整理入库，Emby 看到正片后订阅完成。其他来源（本地库/2bt0/Grab4K）仍走 115 离线下载。</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small">115 订阅保存目录名</label>
+                        <input type="text" class="form-control form-control-sm" id="cfgSaveDir" value="订阅待整理">
+                        <div class="form-text">在 115 默认保存目录下自动创建</div>
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small">上映后宽限天数</label>
+                        <input type="number" class="form-control form-control-sm" id="cfgGraceDays" value="7" min="0" max="60">
+                        <div class="form-text">未上映影片到「上映日 + 宽限」后才开始搜索</div>
+                    </div>
+                    <div class="col-12 col-md-4 d-flex align-items-end">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="cfgAutoTransfer" checked>
+                            <label class="form-check-label small" for="cfgAutoTransfer">命中后自动下载/转存（PT 走 qB，其余走 115 离线）</label>
+                        </div>
+                    </div>
+
+                    <div class="col-12">
+                        <hr class="my-2">
+                        <div class="row g-2 align-items-center">
+                            <div class="col-auto"><span class="small text-muted">自动任务：</span></div>
+                            <div class="col-auto"><label class="form-check-label small"><input class="form-check-input me-1" type="checkbox" id="cfgAutoDiscovery" checked>占位库同步</label></div>
+                            <div class="col-auto"><label class="form-check-label small"><input class="form-check-input me-1" type="checkbox" id="cfgAutoFavorites" checked>收藏轮询</label></div>
+                            <div class="col-auto"><label class="form-check-label small"><input class="form-check-input me-1" type="checkbox" id="cfgAutoProcess" checked>订阅处理</label></div>
+                            <div class="col-auto"><span class="small text-muted ms-2">占位库间隔(小时)</span><input type="number" class="form-control form-control-sm d-inline-block ms-1" style="width:70px" id="cfgDiscoveryHours" value="6" min="1" max="168"></div>
+                            <div class="col-auto"><span class="small text-muted">收藏间隔(分钟)</span><input type="number" class="form-control form-control-sm d-inline-block ms-1" style="width:70px" id="cfgPollMinutes" value="2" min="1" max="60"></div>
+                            <div class="col-auto"><span class="small text-muted">处理间隔(分钟)</span><input type="number" class="form-control form-control-sm d-inline-block ms-1" style="width:70px" id="cfgProcessMinutes" value="5" min="1" max="1440"></div>
+                        </div>
+                    </div>
+
+                    <div class="col-12">
+                        <button type="button" class="btn btn-primary btn-sm" onclick="saveSubConfig()"><i class="bi bi-save me-1"></i>保存配置</button>
+                    </div>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-header"><i class="bi bi-list-check me-2"></i>订阅列表</div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th style="width:60px">ID</th>
+                        <th>影片</th>
+                        <th style="width:80px">状态</th>
+                        <th style="width:70px">尝试</th>
+                        <th>命中资源</th>
+                        <th>最近错误</th>
+                        <th style="width:150px">更新时间</th>
+                        <th style="width:120px">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="subTableBody">
+                    <tr><td colspan="8" class="text-center text-muted py-4">暂无订阅</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-header" style="cursor:pointer;" data-bs-toggle="collapse" data-bs-target="#discoveryCollapse">
+        <i class="bi bi-collection-play me-2"></i>占位发现库条目 <span id="discCount" class="badge bg-secondary ms-1">0</span>
+    </div>
+    <div class="collapse" id="discoveryCollapse">
+        <div class="card-body p-0">
+            <div class="table-responsive" style="max-height:420px;">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>影片</th>
+                            <th style="width:80px">年份</th>
+                            <th style="width:90px">状态</th>
+                            <th>占位目录</th>
+                            <th style="width:150px">更新时间</th>
+                        </tr>
+                    </thead>
+                    <tbody id="discTableBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-header"><i class="bi bi-journal-text me-2"></i>订阅活动</div>
+    <div class="card-body sub-event-list" id="eventList">
+        <div class="text-muted text-center py-3">暂无活动记录</div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_script %}
+<script>
+    var _realLibraryIds = [];
+    var _embyLibraries = [];
+    var _overviewTimer = null;
+
+    const STATUS_LABELS = {
+        pending: '待搜索', waiting_release: '待上映', transferred: '已转存',
+        completed: '已完成', cancelled: '已取消'
+    };
+    const STATUS_CLASSES = {
+        pending: 'bg-warning text-dark', waiting_release: 'bg-info text-dark',
+        transferred: 'bg-primary', completed: 'bg-success', cancelled: 'bg-secondary'
+    };
+    const DISC_LABELS = { active: '可订阅', subscribed: '已订阅', completed: '已完成' };
+    const DISC_CLASSES = { active: 'bg-success', subscribed: 'bg-primary', completed: 'bg-secondary' };
+    const SOURCE_LABELS = { local: '本地库', bt0: '2bt0', grab4k: 'Grab4K', remote: '论坛', mp: 'MoviePilot PT', wall: '海报墙' };
+
+    function fmtStatus(s) { return STATUS_LABELS[s] || s || '-'; }
+    function subBadge(s) {
+        return '<span class="badge sub-status-badge ' + (STATUS_CLASSES[s] || 'bg-secondary') + '">' + escapeHtml(fmtStatus(s)) + '</span>';
+    }
+
+    var _manualResults = [];
+
+    async function searchManualMovie() {
+        const q = document.getElementById('manualMovieQuery').value.trim();
+        const year = document.getElementById('manualMovieYear').value.trim();
+        const statusEl = document.getElementById('manualSearchStatus');
+        const box = document.getElementById('manualResults');
+        if (!q) { showToast('请输入片名关键词', 'warning'); return; }
+        statusEl.textContent = '正在搜索 TMDB...';
+        try {
+            const resp = await apiFetch('/subscriptions/tmdb/search?query=' + encodeURIComponent(q) + '&year=' + encodeURIComponent(year));
+            const r = await resp.json();
+            if (!r.success) { statusEl.textContent = r.message || '搜索失败'; box.innerHTML = ''; return; }
+            _manualResults = r.results || [];
+            statusEl.textContent = '共找到 ' + _manualResults.length + ' 条结果';
+            if (!_manualResults.length) { box.innerHTML = '<div class="text-muted small">未找到匹配影片，可尝试只输入片名或换一个关键词</div>'; return; }
+            box.innerHTML = _manualResults.map(m => {
+                const poster = m.poster_url ? '<img src="' + escapeHtml(m.poster_url) + '" alt="" style="width:64px;height:96px;object-fit:cover;border-radius:4px;background:#222;flex:0 0 auto;">' : '<div style="width:64px;height:96px;border-radius:4px;background:#333;flex:0 0 auto;"></div>';
+                let badges = '';
+                if (m.in_library) badges += '<span class="badge bg-success me-1">已在 Emby 媒体库</span>';
+                if (m.subscription_status) badges += '<span class="badge ' + (STATUS_CLASSES[m.subscription_status] || 'bg-secondary') + ' me-1">订阅：' + escapeHtml(fmtStatus(m.subscription_status)) + '</span>';
+                if (m.in_discovery && !m.subscription_status) badges += '<span class="badge bg-info text-dark me-1">已在待订阅库</span>';
+                let buttons = '';
+                if (!m.in_library) {
+                    if (!m.in_discovery) buttons += '<button class="btn btn-outline-primary btn-sm me-1" type="button" onclick="addManualMovie(' + m.tmdb_id + ',\'discover\')">加入待订阅库</button>';
+                    if (!m.subscription_status) buttons += '<button class="btn btn-success btn-sm" type="button" onclick="addManualMovie(' + m.tmdb_id + ',\'subscribe\')">直接订阅</button>';
+                }
+                const overview = escapeHtml((m.overview || '').slice(0, 90)) + ((m.overview || '').length > 90 ? '...' : '');
+                return '<div class="col-12 col-xl-6"><div class="border rounded p-2 h-100 d-flex gap-2">' + poster +
+                    '<div class="flex-grow-1 min-width-0">' +
+                    '<div class="d-flex justify-content-between align-items-start gap-2">' +
+                    '<div class="fw-medium">' + escapeHtml(m.title || '') + ' <span class="text-muted small">' + escapeHtml(m.year || '') + ' · TMDB:' + m.tmdb_id + '</span></div>' +
+                    '<div class="text-warning small text-nowrap">★ ' + Number(m.vote_average || 0).toFixed(1) + '</div></div>' +
+                    (m.original_title ? '<div class="text-muted small">' + escapeHtml(m.original_title) + '</div>' : '') +
+                    '<div class="text-muted small mb-1" style="line-height:1.4;">' + overview + '</div>' +
+                    '<div class="mb-1">' + badges + '</div>' +
+                    '<div>' + buttons + '</div>' +
+                    '</div></div></div>';
+            }).join('');
+        } catch (e) {
+            statusEl.textContent = '搜索失败: ' + e.message;
+        }
+    }
+
+    async function addManualMovie(tmdbId, mode) {
+        const statusEl = document.getElementById('manualSearchStatus');
+        statusEl.textContent = mode === 'subscribe' ? '正在创建订阅...' : '正在加入待订阅库...';
+        try {
+            const resp = await apiFetch('/subscriptions/manual/add', {
+                method: 'POST',
+                body: 'tmdb_id=' + encodeURIComponent(tmdbId) + '&mode=' + encodeURIComponent(mode)
+            });
+            const r = await resp.json();
+            showToast(r.message || (r.success ? '操作成功' : '操作失败'), r.success ? 'success' : 'danger');
+            statusEl.textContent = r.message || '';
+            await loadOverview();
+            if (document.getElementById('manualMovieQuery').value.trim()) {
+                await searchManualMovie();
+            }
+        } catch (e) {
+            showToast('操作失败: ' + e.message, 'danger');
+        }
+    }
+
+    async function loadSubConfig() {
+        try {
+            const resp = await apiFetch('/subscriptions/config');
+            const r = await resp.json();
+            if (!r.success) { showToast(r.message || '加载配置失败', 'danger'); return; }
+            document.getElementById('cfgBaseUrl').value = r.base_url || '';
+            document.getElementById('cfgApiKey').value = r.api_key_masked || '';
+            document.getElementById('cfgDiscoverName').value = r.discover_library_name || '待订阅';
+            document.getElementById('cfgDiscoverId').value = r.discover_library_id || '';
+            document.getElementById('cfgLibraryDir').value = r.library_dir || '';
+            document.getElementById('cfgPlaceholderUrl').value = r.placeholder_video_url || '';
+            document.getElementById('placeholderHint').textContent = '留空使用默认地址：' + (r.placeholder_video_hint || '');
+            document.getElementById('cfgMaxItems').value = r.max_items || 120;
+            document.getElementById('cfgSaveDir').value = r.save_dir_name || '订阅待整理';
+            document.getElementById('cfgGraceDays').value = r.release_grace_days;
+            document.getElementById('cfgAutoTransfer').checked = !!r.auto_transfer;
+            document.getElementById('cfgAutoDiscovery').checked = !!r.auto_discovery;
+            document.getElementById('cfgAutoFavorites').checked = !!r.auto_favorites;
+            document.getElementById('cfgAutoProcess').checked = !!r.auto_process;
+            document.getElementById('cfgDiscoveryHours').value = r.discovery_interval_hours || 6;
+            document.getElementById('cfgPollMinutes').value = r.favorite_poll_minutes || 2;
+            document.getElementById('cfgProcessMinutes').value = r.process_interval_minutes || 5;
+            document.getElementById('cfgMpBaseUrl').value = r.mp_base_url || '';
+            document.getElementById('cfgMpToken').value = r.mp_api_token_masked || '';
+            document.getElementById('cfgMpProxy').value = r.mp_proxy_url || '';
+            document.getElementById('cfgMpTimeout').value = r.mp_timeout || 120;
+            document.getElementById('cfgMpEnabled').checked = !!r.mp_enabled;
+            document.getElementById('cfgQbUrl').value = r.qb_url || '';
+            document.getElementById('cfgQbKey').value = r.qb_api_key_masked || '';
+            document.getElementById('cfgQbSavePath').value = r.qb_save_path || '/HDD4/Download';
+            document.getElementById('cfgQbTags').value = r.qb_tags || '订阅';
+            const lists = new Set(r.lists || []);
+            document.querySelectorAll('.sub-list-cb').forEach(cb => { cb.checked = lists.size ? lists.has(cb.value) : true; });
+            const sources = new Set(r.search_sources || []);
+            document.querySelectorAll('.sub-source-cb').forEach(cb => { cb.checked = sources.has(cb.value); });
+            const res = new Set(r.prefer_resolutions || []);
+            document.querySelectorAll('.sub-res-cb').forEach(cb => { cb.checked = res.size ? res.has(cb.value) : true; });
+            _realLibraryIds = r.real_library_ids || [];
+            if (_embyLibraries.length) renderEmbyLibraries(_embyLibraries);
+
+            const badge = document.getElementById('subConfigBadge');
+            badge.className = 'badge me-2 ' + (r.configured ? 'bg-success' : 'bg-danger');
+            badge.textContent = r.configured ? 'Emby 已配置' : 'Emby 未配置';
+            const tb = document.getElementById('subTmdbBadge');
+            tb.className = 'badge me-2 ' + (r.tmdb_configured ? 'bg-success' : 'bg-danger');
+            tb.textContent = r.tmdb_configured ? 'TMDB 已配置' : 'TMDB 未配置';
+        } catch (e) {
+            showToast('加载配置失败: ' + e.message, 'danger');
+        }
+    }
+
+    function renderEmbyLibraries(libs) {
+        const el = document.getElementById('realLibList');
+        const coverName = (document.getElementById('cfgDiscoverName').value || '待订阅').trim();
+        if (!libs.length) { el.innerHTML = '<div class="text-muted small">未获取到媒体库</div>'; return; }
+        const selected = new Set(_realLibraryIds);
+        el.innerHTML = libs.map(lib => {
+            const isCover = (lib.name || '').trim() === coverName;
+            const checked = selected.has(lib.id) && !isCover;
+            return '<label class="form-check-label small me-3 d-inline-block">' +
+                '<input class="form-check-input me-1 sub-reallib-cb" type="checkbox" value="' + escapeHtml(lib.id) + '"' +
+                (checked ? ' checked' : '') + (isCover ? ' disabled' : '') + '>' +
+                escapeHtml(lib.name || lib.id) + (isCover ? '（占位库，无需勾选）' : '') + '</label>';
+        }).join('');
+    }
+
+    async function fetchEmbyLibraries() {
+        const baseUrl = document.getElementById('cfgBaseUrl').value.trim();
+        const apiKey = document.getElementById('cfgApiKey').value.trim();
+        const status = document.getElementById('libListStatus');
+        status.textContent = '获取中...';
+        try {
+            const resp = await apiFetch('/subscriptions/emby/libraries?base_url=' + encodeURIComponent(baseUrl) + '&api_key=' + encodeURIComponent(apiKey));
+            const r = await resp.json();
+            if (!r.success) { status.textContent = r.message || '获取失败'; return; }
+            _embyLibraries = r.libraries || [];
+            renderEmbyLibraries(_embyLibraries);
+            status.textContent = '共 ' + _embyLibraries.length + ' 个媒体库';
+        } catch (e) {
+            status.textContent = '获取失败: ' + e.message;
+        }
+    }
+
+    function collectSubConfig() {
+        const params = new URLSearchParams();
+        params.set('base_url', document.getElementById('cfgBaseUrl').value.trim());
+        params.set('api_key', document.getElementById('cfgApiKey').value.trim());
+        params.set('discover_library_name', document.getElementById('cfgDiscoverName').value.trim());
+        params.set('discover_library_id', document.getElementById('cfgDiscoverId').value.trim());
+        params.set('library_dir', document.getElementById('cfgLibraryDir').value.trim());
+        params.set('placeholder_video_url', document.getElementById('cfgPlaceholderUrl').value.trim());
+        params.set('max_items', document.getElementById('cfgMaxItems').value.trim());
+        params.set('save_dir_name', document.getElementById('cfgSaveDir').value.trim());
+        params.set('release_grace_days', document.getElementById('cfgGraceDays').value.trim());
+        params.set('auto_transfer', document.getElementById('cfgAutoTransfer').checked ? '1' : '0');
+        params.set('auto_discovery', document.getElementById('cfgAutoDiscovery').checked ? '1' : '0');
+        params.set('auto_favorites', document.getElementById('cfgAutoFavorites').checked ? '1' : '0');
+        params.set('auto_process', document.getElementById('cfgAutoProcess').checked ? '1' : '0');
+        params.set('discovery_interval_hours', document.getElementById('cfgDiscoveryHours').value.trim());
+        params.set('favorite_poll_minutes', document.getElementById('cfgPollMinutes').value.trim());
+        params.set('process_interval_minutes', document.getElementById('cfgProcessMinutes').value.trim());
+        params.set('lists', Array.from(document.querySelectorAll('.sub-list-cb:checked')).map(cb => cb.value).join(','));
+        params.set('search_sources', Array.from(document.querySelectorAll('.sub-source-cb:checked')).map(cb => cb.value).join(','));
+        params.set('mp_base_url', document.getElementById('cfgMpBaseUrl').value.trim());
+        params.set('mp_api_token', document.getElementById('cfgMpToken').value.trim());
+        params.set('mp_proxy_url', document.getElementById('cfgMpProxy').value.trim());
+        params.set('mp_timeout', document.getElementById('cfgMpTimeout').value.trim());
+        params.set('mp_enabled', document.getElementById('cfgMpEnabled').checked ? '1' : '0');
+        params.set('qb_url', document.getElementById('cfgQbUrl').value.trim());
+        params.set('qb_api_key', document.getElementById('cfgQbKey').value.trim());
+        params.set('qb_save_path', document.getElementById('cfgQbSavePath').value.trim());
+        params.set('qb_tags', document.getElementById('cfgQbTags').value.trim());
+        // 按界面顺序固定清晰度优先级
+        const resOrder = ['2160p', '1080p', '720p', '480p'];
+        const checkedRes = new Set(Array.from(document.querySelectorAll('.sub-res-cb:checked')).map(cb => cb.value));
+        params.set('prefer_resolutions', resOrder.filter(x => checkedRes.has(x)).join(','));
+        const libCbs = document.querySelectorAll('.sub-reallib-cb');
+        if (libCbs.length) {
+            params.set('real_library_ids', Array.from(document.querySelectorAll('.sub-reallib-cb:checked')).map(cb => cb.value).join(','));
+        } else {
+            // 未从 Emby 重新获取媒体库列表时保留已保存的配置，避免被空值覆盖
+            params.set('real_library_ids', _realLibraryIds.join(','));
+        }
+        return params;
+    }
+
+    async function saveSubConfig() {
+        try {
+            const resp = await apiFetch('/subscriptions/config', { method: 'POST', body: collectSubConfig().toString() });
+            const r = await resp.json();
+            if (r.success) {
+                showToast(r.message || '保存成功', 'success');
+                await loadSubConfig();
+            } else {
+                showToast(r.message || '保存失败', 'danger');
+            }
+        } catch (e) {
+            showToast('保存失败: ' + e.message, 'danger');
+        }
+    }
+
+    function renderStatus() {
+        const st = (window._subRuntime || {});
+        [['discovery', 'statusDiscovery', 'dotDiscovery'], ['favorites', 'statusFavorites', 'dotFavorites'], ['process', 'statusProcess', 'dotProcess']].forEach(([key, textId, dotId]) => {
+            const item = st[key] || {};
+            const dot = document.getElementById(dotId);
+            const txt = document.getElementById(textId);
+            dot.className = 'sub-status-dot ' + (item.running ? 'sub-job-running' : 'sub-job-idle');
+            txt.textContent = item.running ? '运行中...' : (item.last_time ? (item.last_result || '空闲') : '未运行');
+        });
+    }
+
+    function renderOverview(r) {
+        window._subRuntime = r.runtime || {};
+        renderStatus();
+        const st = r.stats || {};
+        const sc = st.subscriptions || {};
+        const dc = st.discovery || {};
+        document.getElementById('subStatsText').textContent =
+            '订阅 ' + (st.total_subs || 0) + ' 条（待搜索' + (sc.pending || 0) + ' / 待上映' + (sc.waiting_release || 0) +
+            ' / 已转存' + (sc.transferred || 0) + ' / 已完成' + (sc.completed || 0) + '），占位条目 ' + (st.total_discovery || 0) + ' 个';
+
+        // 订阅表
+        const subs = r.subscriptions || [];
+        const tbody = document.getElementById('subTableBody');
+        if (!subs.length) {
+            tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">暂无订阅，在 Emby 的「待订阅」库里收藏影片即可创建</td></tr>';
+        } else {
+            tbody.innerHTML = subs.map(s => {
+                const title = escapeHtml(s.title || '');
+                const year = escapeHtml(s.year || '');
+                const candidate = s.candidate_title ? escapeHtml(s.candidate_title) + '<br><span class="text-muted small">' + escapeHtml(SOURCE_LABELS[s.candidate_source] || s.candidate_source || '') + '</span>' : '<span class="text-muted">-</span>';
+                const err = s.last_error ? '<span class="text-danger small">' + escapeHtml(s.last_error) + '</span>' : '<span class="text-muted">-</span>';
+                let ops = '';
+                if (s.status === 'pending' || s.status === 'waiting_release') {
+                    ops = '<button class="btn btn-outline-primary btn-sm me-1" onclick="retrySub(' + s.id + ')">重试</button>' +
+                          '<button class="btn btn-outline-danger btn-sm" onclick="cancelSub(' + s.id + ')">取消</button>';
+                } else if (s.status === 'transferred') {
+                    ops = '<span class="text-muted small">等待入库</span>';
+                } else if (s.status === 'completed') {
+                    ops = '<span class="text-success small">' + escapeHtml(s.completed_at || '') + '</span>';
+                }
+                return '<tr>' +
+                    '<td class="text-muted">' + s.id + '</td>' +
+                    '<td><div class="fw-medium">' + title + '</div><div class="text-muted small">' + year + ' · TMDB:' + s.tmdb_id + '</div></td>' +
+                    '<td>' + subBadge(s.status) + '</td>' +
+                    '<td>' + (s.attempts || 0) + '</td>' +
+                    '<td>' + candidate + '</td>' +
+                    '<td>' + err + '</td>' +
+                    '<td class="text-muted small">' + escapeHtml(s.updated_at || '') + '</td>' +
+                    '<td>' + ops + '</td>' +
+                    '</tr>';
+            }).join('');
+        }
+
+        // 占位条目
+        const disc = r.discovery_items || [];
+        document.getElementById('discCount').textContent = disc.length;
+        const dbody = document.getElementById('discTableBody');
+        if (!disc.length) {
+            dbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">暂无占位条目</td></tr>';
+        } else {
+            dbody.innerHTML = disc.map(d => '<tr>' +
+                '<td>' + escapeHtml(d.title || '') + ' <span class="text-muted small">' + escapeHtml(d.original_title || '') + '</span></td>' +
+                '<td class="text-muted small">' + escapeHtml(d.year || '') + '</td>' +
+                '<td><span class="badge ' + (DISC_CLASSES[d.status] || 'bg-secondary') + '">' + escapeHtml(DISC_LABELS[d.status] || d.status) + '</span></td>' +
+                '<td class="text-muted small">' + escapeHtml(d.folder_name || '') + '</td>' +
+                '<td class="text-muted small">' + escapeHtml(d.updated_at || '') + '</td>' +
+                '</tr>').join('');
+        }
+
+        // 活动日志
+        const events = r.events || [];
+        const evEl = document.getElementById('eventList');
+        if (!events.length) {
+            evEl.innerHTML = '<div class="text-muted text-center py-3">暂无活动记录</div>';
+        } else {
+            evEl.innerHTML = events.map(e => '<div class="mb-1">' +
+                '<span class="text-muted">' + escapeHtml(e.created_at || '') + '</span> ' +
+                '<span class="badge bg-secondary me-1">' + escapeHtml(e.event || '') + '</span>' +
+                escapeHtml(e.message || '') + '</div>').join('');
+        }
+    }
+
+    async function loadOverview() {
+        try {
+            const resp = await apiFetch('/subscriptions/overview');
+            const r = await resp.json();
+            if (r.success) renderOverview(r);
+        } catch (e) {
+            // 静默失败，避免轮询弹窗
+        }
+    }
+
+    async function postSubAction(url, okMsg, body) {
+        try {
+            const opts = { method: 'POST' };
+            if (body) opts.body = body;
+            const resp = await apiFetch(url, opts);
+            const r = await resp.json();
+            showToast(r.message || (r.success ? okMsg : '操作失败'), r.success ? 'success' : 'danger');
+            await loadOverview();
+        } catch (e) {
+            showToast('操作失败: ' + e.message, 'danger');
+        }
+    }
+
+    function syncDiscovery() { postSubAction('/subscriptions/discovery/sync', '已开始同步占位库'); }
+    function syncFavorites() { postSubAction('/subscriptions/favorites/sync', '已开始同步收藏'); }
+    function runProcess(force) {
+        postSubAction('/subscriptions/process', '已开始处理订阅', 'force=' + (force ? '1' : '0'));
+    }
+    function retrySub(id) { postSubAction('/subscriptions/' + id + '/retry', '已触发重试'); }
+    function cancelSub(id) { postSubAction('/subscriptions/' + id + '/cancel', '已取消'); }
+
+    async function refreshAll() {
+        await loadSubConfig();
+        await loadOverview();
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        refreshAll();
+        _overviewTimer = setInterval(() => {
+            if (!document.hidden) loadOverview();
+        }, 8000);
+    });
+</script>
+{% endblock %}

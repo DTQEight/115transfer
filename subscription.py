@@ -1493,6 +1493,81 @@ def cancel_subscription(sub_id: int) -> Dict[str, Any]:
     return {'success': True, 'message': '已取消订阅'}
 
 
+def subscribe_discovery_item(tmdb_id: int) -> Dict[str, Any]:
+    """海报墙点击 ♥ 直接订阅占位发现库中的影片"""
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {'success': False, 'message': '无效的 TMDB ID'}
+    if tid <= 0:
+        return {'success': False, 'message': '无效的 TMDB ID'}
+    cfg = emby.get_config()
+    grace_days = int(cfg.get('release_grace_days') or 7)
+    now_str = _now_str()
+    status = 'pending'
+    created = False
+    with _db() as conn:
+        disc = conn.execute('SELECT * FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
+        if not disc:
+            return {'success': False, 'message': '该影片不在待订阅海报墙中'}
+        active = conn.execute(
+            "SELECT * FROM subscriptions WHERE tmdb_id=? AND status != 'cancelled' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if active is not None:
+            conn.execute("UPDATE discovery_items SET status='subscribed', updated_at=? WHERE tmdb_id=?",
+                         (now_str, tid))
+            return {
+                'success': True,
+                'message': '该影片已在订阅中',
+                'subscription_id': int(active['id']),
+                'status': active['status'],
+            }
+        release_date = str(disc['release_date'] or '')
+        status, next_run = _initial_schedule(release_date, grace_days)
+        cur = conn.execute(
+            'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
+            'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+            (tid, disc['title'] or '', disc['original_title'] or '', disc['year'] or '', release_date,
+             status, 'wall', '', next_run, now_str, now_str),
+        )
+        sub_id = int(cur.lastrowid)
+        conn.execute("UPDATE discovery_items SET status='subscribed', updated_at=? WHERE tmdb_id=?",
+                     (now_str, tid))
+        _add_event(conn, sub_id, tid, 'created',
+                   f'海报墙订阅「{disc["title"]}」({disc["year"] or ""})')
+        created = True
+    if created:
+        _trigger_async('process', force=False)
+    if status == 'pending':
+        msg = '已订阅，正在后台自动搜索资源'
+    else:
+        msg = '已订阅，待上映后会自动搜索资源'
+    return {'success': True, 'message': msg, 'subscription_id': sub_id, 'status': status}
+
+
+def get_discovery_poster_path(tmdb_id: int) -> str:
+    """获取占位发现条目本地海报文件路径，不存在返回空字符串"""
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return ''
+    with _db() as conn:
+        row = conn.execute('SELECT folder_name FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
+    if not row:
+        return ''
+    library_dir = str(emby.get_config().get('library_dir') or '').strip()
+    folder = os.path.basename(str(row['folder_name'] or '').strip())
+    if not library_dir or not folder:
+        return ''
+    for name in ('poster.jpg', 'poster.jpeg', 'poster.png', 'folder.jpg', 'folder.png'):
+        path = os.path.join(library_dir, folder, name)
+        if os.path.isfile(path):
+            return path
+    return ''
+
+
 def retry_subscription(sub_id: int) -> Dict[str, Any]:
     now_str = _now_str()
     with _db() as conn:

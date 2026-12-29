@@ -2,6 +2,7 @@
 import json
 import os
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -192,22 +193,112 @@ def trigger_branch_scan(save_cid: Optional[str] = None) -> Dict[str, Any]:
 
         triggered: List[str] = []
         skipped: List[str] = []
+        watch_states: Dict[Any, Dict[str, Any]] = {}
         for task in target_tasks:
             tid = task.get('id')
             name = str(task.get('name') or tid)
             if task.get('is_scanning'):
                 skipped.append(name)
                 continue
+            watch_states[tid] = {
+                'name': name,
+                'before_updated': task.get('updated_at'),
+                'before_last_scan': task.get('last_scan'),
+            }
             client.post(f'/admin/strm/tasks/{tid}/run', body={}, params={'mode': 'branch'})
             triggered.append(name)
         if triggered:
+            _start_scan_watch(cfg, watch_states)
             msg = f'已触发分支扫描: {", ".join(triggered)}'
             if skipped:
                 msg += f'；正在扫描中跳过: {", ".join(skipped)}'
-            return {'success': True, 'message': msg, 'triggered': triggered, 'skipped': skipped}
+            return {'success': True, 'message': msg, 'triggered': triggered,
+                    'skipped': skipped, 'task_ids': list(watch_states.keys())}
         if skipped:
             return {'success': True, 'message': f'任务正在扫描中: {", ".join(skipped)}', 'triggered': [], 'skipped': skipped}
         return {'success': False, 'message': '没有可触发的 STRM 任务'}
     except Exception as e:
         logger.warning(f'[LitePan] 触发分支扫描失败: {e}')
         return {'success': False, 'message': str(e)}
+
+
+def _start_scan_watch(cfg: Dict[str, Any], states: Dict[Any, Dict[str, Any]]) -> None:
+    """后台等待分支扫描完成，完成后按结果联动 Emby 媒体库扫描"""
+    if not states:
+        return
+    t = threading.Thread(target=_watch_scan_completion, args=(cfg, states),
+                         daemon=True, name='litepan-scan-watch')
+    t.start()
+
+
+def _watch_scan_completion(cfg: Dict[str, Any], states: Dict[Any, Dict[str, Any]]) -> None:
+    try:
+        client = _LitePanClient(cfg)
+        client.login()
+    except Exception as e:
+        logger.warning(f'[LitePan] 扫描完成监听登录失败: {e}')
+        return
+    deadline = time.time() + 900  # 最长等待 15 分钟
+    time.sleep(2)
+    seen_scanning = {tid: False for tid in states}
+    finished: Dict[Any, Dict[str, Any]] = {}
+    while time.time() < deadline:
+        try:
+            tasks: List[Dict[str, Any]] = client.get('/admin/strm/tasks') or []
+        except Exception as e:
+            logger.warning(f'[LitePan] 查询扫描状态失败，稍后重试: {e}')
+            time.sleep(5)
+            try:
+                client.login()
+            except Exception:
+                pass
+            continue
+        task_map = {t.get('id'): t for t in tasks}
+        for tid, st in states.items():
+            if tid in finished:
+                continue
+            task = task_map.get(tid)
+            if not task:
+                finished[tid] = {'name': st.get('name'), 'status': 'missing',
+                                 'generated': 0, 'updated': 0, 'removed': 0}
+                continue
+            scanning = bool(task.get('is_scanning'))
+            if scanning:
+                seen_scanning[tid] = True
+            changed = (task.get('updated_at') != st.get('before_updated') or
+                       task.get('last_scan') != st.get('before_last_scan'))
+            if (seen_scanning[tid] and not scanning) or (changed and not scanning):
+                finished[tid] = {
+                    'name': st.get('name') or task.get('name') or tid,
+                    'status': task.get('last_scan_status'),
+                    'generated': int(task.get('generated_count') or 0),
+                    'updated': int(task.get('updated_count') or 0),
+                    'removed': int(task.get('removed_count') or 0),
+                }
+        if len(finished) >= len(states):
+            break
+        time.sleep(5)
+    else:
+        logger.warning(f'[LitePan] 等待分支扫描完成超时，跳过 Emby 联动: tasks={list(states.keys())}')
+        return
+
+    summaries = []
+    total_changes = 0
+    for info in finished.values():
+        summaries.append(
+            f'{info["name"]}({info["status"]}, 新增{info["generated"]}/更新{info["updated"]}/删除{info["removed"]})'
+        )
+        total_changes += info['generated'] + info['updated'] + info['removed']
+    logger.info(f'[LitePan] STRM 分支扫描完成: {"；".join(summaries)}')
+    if total_changes <= 0:
+        logger.info('[LitePan] 本次扫描无新增/更新/删除 STRM，跳过 Emby 媒体库扫描')
+        return
+    try:
+        import emby
+        ok, msg = emby.refresh_library()
+        if ok:
+            logger.info(f'[LitePan] STRM 扫描完成，联动触发 Emby 媒体库扫描: {msg}')
+        else:
+            logger.warning(f'[LitePan] STRM 扫描完成，但触发 Emby 媒体库扫描失败: {msg}')
+    except Exception as e:
+        logger.warning(f'[LitePan] STRM 扫描完成，联动触发 Emby 媒体库扫描异常: {e}')

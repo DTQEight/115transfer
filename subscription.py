@@ -1052,6 +1052,10 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
 
 
 def _get_save_dir(cfg: Dict[str, Any]) -> Optional[str]:
+    # 优先使用订阅单独设置的 115 目录 cid
+    custom_cid = str(cfg.get('save_dir_cid') or '').strip()
+    if custom_cid and custom_cid != '0':
+        return custom_cid
     dir_name = str(cfg.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
     try:
         root_cid, _root_name = cloud115.get_default_save_path()

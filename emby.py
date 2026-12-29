@@ -48,6 +48,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'prefer_resolutions': ['2160p', '1080p', '720p'],
     'auto_transfer': True,
     'save_dir_name': '订阅待整理',
+    'save_dir_cid': '',
+    'save_dir_path': '',
     # 调度与宽限
     'auto_discovery': True,
     'auto_favorites': True,

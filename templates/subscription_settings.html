@@ -187,9 +187,15 @@
                     </div>
 
                     <div class="col-12 col-md-4">
-                        <label class="form-label small">115 订阅保存目录名</label>
-                        <input type="text" class="form-control form-control-sm" id="cfgSaveDir" value="订阅待整理">
-                        <div class="form-text">在 115 默认保存目录下自动创建</div>
+                        <label class="form-label small">115 订阅转存保存目录</label>
+                        <div class="input-group input-group-sm">
+                            <input type="text" class="form-control form-control-sm" id="cfgSaveDirDisplay" readonly placeholder="默认（默认保存路径 / 订阅待整理）">
+                            <input type="hidden" id="cfgSaveDirCid" value="">
+                            <input type="hidden" id="cfgSaveDirPath" value="">
+                            <button class="btn btn-outline-primary btn-sm" type="button" onclick="openSaveDirBrowser()" title="选择 115 目录"><i class="bi bi-folder2-open me-1"></i>选择</button>
+                            <button class="btn btn-outline-secondary btn-sm" type="button" onclick="clearSaveDir()" title="恢复默认目录"><i class="bi bi-x-lg"></i></button>
+                        </div>
+                        <div class="form-text">单独指定订阅磁力转存的 115 保存目录；未选择时使用默认保存路径下的「订阅待整理」</div>
                     </div>
                     <div class="col-12 col-md-4">
                         <label class="form-label small">上映后宽限天数</label>
@@ -280,12 +286,40 @@
         <div class="text-muted text-center py-3">暂无活动记录</div>
     </div>
 </div>
+
+<!-- 115 订阅保存目录选择 -->
+<div class="modal fade" id="saveDirModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-folder2 me-2"></i>选择订阅保存目录</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div id="saveDirBreadcrumb" class="mb-2 text-muted small">全部文件</div>
+                <div id="saveDirList" style="max-height: 320px; overflow-y: auto;">
+                    <p class="text-muted text-center">加载中...</p>
+                </div>
+            </div>
+            <div class="modal-footer justify-content-between">
+                <button class="btn btn-outline-secondary btn-sm" type="button" onclick="saveDirNavigateToParent()">
+                    <i class="bi bi-arrow-left me-1"></i>返回上级
+                </button>
+                <button class="btn btn-primary btn-sm" type="button" onclick="confirmSaveDir()">
+                    <i class="bi bi-check-lg me-1"></i>选择此目录
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block extra_script %}
     var _realLibraryIds = [];
     var _embyLibraries = [];
     var _overviewTimer = null;
+    var _saveDirStack = [];
+    var _saveDirDefaultName = '订阅待整理';
 
     const STATUS_LABELS = {
         pending: '待搜索', waiting_release: '待上映', transferred: '已提交下载',
@@ -423,7 +457,10 @@
             document.getElementById('cfgPlaceholderUrl').value = r.placeholder_video_url || '';
             document.getElementById('placeholderHint').textContent = '留空使用默认地址：' + (r.placeholder_video_hint || '');
             document.getElementById('cfgMaxItems').value = r.max_items || 120;
-            document.getElementById('cfgSaveDir').value = r.save_dir_name || '订阅待整理';
+            _saveDirDefaultName = r.save_dir_name || '订阅待整理';
+            document.getElementById('cfgSaveDirCid').value = r.save_dir_cid || '';
+            document.getElementById('cfgSaveDirPath').value = r.save_dir_path || '';
+            updateSaveDirDisplay();
             document.getElementById('cfgGraceDays').value = r.release_grace_days;
             document.getElementById('cfgAutoTransfer').checked = !!r.auto_transfer;
             document.getElementById('cfgAutoDiscovery').checked = !!r.auto_discovery;
@@ -502,7 +539,9 @@
         params.set('library_dir', document.getElementById('cfgLibraryDir').value.trim());
         params.set('placeholder_video_url', document.getElementById('cfgPlaceholderUrl').value.trim());
         params.set('max_items', document.getElementById('cfgMaxItems').value.trim());
-        params.set('save_dir_name', document.getElementById('cfgSaveDir').value.trim());
+        params.set('save_dir_name', _saveDirDefaultName || '订阅待整理');
+        params.set('save_dir_cid', document.getElementById('cfgSaveDirCid').value.trim());
+        params.set('save_dir_path', document.getElementById('cfgSaveDirPath').value.trim());
         params.set('release_grace_days', document.getElementById('cfgGraceDays').value.trim());
         params.set('auto_transfer', document.getElementById('cfgAutoTransfer').checked ? '1' : '0');
         params.set('auto_discovery', document.getElementById('cfgAutoDiscovery').checked ? '1' : '0');
@@ -672,6 +711,82 @@
     async function refreshAll() {
         await loadSubConfig();
         await loadOverview();
+    }
+
+    // ==================== 115 订阅保存目录选择 ====================
+    function updateSaveDirDisplay() {
+        const cid = document.getElementById('cfgSaveDirCid').value.trim();
+        const path = document.getElementById('cfgSaveDirPath').value.trim();
+        const el = document.getElementById('cfgSaveDirDisplay');
+        el.value = (cid && cid !== '0') ? (path || ('CID ' + cid)) : ('默认（默认保存路径 / ' + (_saveDirDefaultName || '订阅待整理') + '）');
+    }
+
+    async function loadSaveDirDirs(cid) {
+        const listEl = document.getElementById('saveDirList');
+        listEl.innerHTML = '<p class="text-muted text-center"><i class="bi bi-arrow-repeat me-1"></i>加载中...</p>';
+        try {
+            const resp = await apiFetch('/media/browse?cid=' + encodeURIComponent(cid));
+            const result = await resp.json();
+            if (!result.success) {
+                listEl.innerHTML = '<p class="text-danger text-center">加载失败: ' + escapeHtml(result.message || '') + '</p>';
+                return;
+            }
+            const dirs = (result.items || []).filter(i => i.type === 'dir');
+            if (!dirs.length) {
+                listEl.innerHTML = '<p class="text-muted text-center">空目录</p>';
+                return;
+            }
+            let html = '<div class="list-group">';
+            dirs.forEach(dir => {
+                const safeName = escapeHtml(dir.name);
+                const safeCid = String(dir.cid || '').replace(/'/g, '');
+                html += '<button type="button" class="list-group-item list-group-item-action rounded-2 mb-1" onclick="saveDirNavigateToDir(\'' + safeCid + '\', this.dataset.name)" data-name="' + safeName + '">' +
+                    '<i class="bi bi-folder2 me-2 text-warning"></i>' + safeName + '</button>';
+            });
+            html += '</div>';
+            listEl.innerHTML = html;
+        } catch (e) {
+            listEl.innerHTML = '<p class="text-danger text-center">加载失败</p>';
+        }
+    }
+
+    function saveDirNavigateToDir(cid, name) {
+        _saveDirStack.push({id: cid, name: name});
+        document.getElementById('saveDirBreadcrumb').textContent = _saveDirStack.map(d => d.name).join(' / ');
+        loadSaveDirDirs(cid);
+    }
+
+    function saveDirNavigateToParent() {
+        if (_saveDirStack.length > 1) {
+            _saveDirStack.pop();
+            document.getElementById('saveDirBreadcrumb').textContent = _saveDirStack.map(d => d.name).join(' / ');
+            const parent = _saveDirStack[_saveDirStack.length - 1];
+            loadSaveDirDirs(parent.id);
+        }
+    }
+
+    function openSaveDirBrowser() {
+        _saveDirStack = [{id: '0', name: '全部文件'}];
+        document.getElementById('saveDirBreadcrumb').textContent = '全部文件';
+        loadSaveDirDirs('0');
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('saveDirModal')).show();
+    }
+
+    function confirmSaveDir() {
+        if (!_saveDirStack.length) return;
+        const current = _saveDirStack[_saveDirStack.length - 1];
+        document.getElementById('cfgSaveDirCid').value = current.id === '0' ? '' : current.id;
+        document.getElementById('cfgSaveDirPath').value = _saveDirStack.map(d => d.name).join(' / ');
+        updateSaveDirDisplay();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('saveDirModal')).hide();
+        showToast(current.id === '0' ? '已设置为默认保存目录' : '已选择订阅保存目录: ' + _saveDirStack.map(d => d.name).join(' / '), 'info');
+    }
+
+    function clearSaveDir() {
+        document.getElementById('cfgSaveDirCid').value = '';
+        document.getElementById('cfgSaveDirPath').value = '';
+        updateSaveDirDisplay();
+        showToast('已恢复默认保存目录，保存配置后生效', 'info');
     }
 
     document.addEventListener('DOMContentLoaded', () => {

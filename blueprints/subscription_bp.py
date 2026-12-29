@@ -121,6 +121,8 @@ def subscription_get_config():
         'prefer_resolutions': cfg.get('prefer_resolutions', []),
         'auto_transfer': bool(cfg.get('auto_transfer', True)),
         'save_dir_name': cfg.get('save_dir_name', '订阅待整理'),
+        'save_dir_cid': cfg.get('save_dir_cid', ''),
+        'save_dir_path': cfg.get('save_dir_path', ''),
         'auto_discovery': bool(cfg.get('auto_discovery', True)),
         'auto_favorites': bool(cfg.get('auto_favorites', True)),
         'auto_process': bool(cfg.get('auto_process', True)),
@@ -168,6 +170,8 @@ def subscription_set_config():
     user_ids = _sub_csv_list('user_ids')
     auto_transfer = _sub_form_bool('auto_transfer', True)
     save_dir_name = (request.form.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
+    save_dir_cid = (request.form.get('save_dir_cid') or '').strip()
+    save_dir_path = (request.form.get('save_dir_path') or '').strip()
     auto_discovery = _sub_form_bool('auto_discovery', True)
     auto_favorites = _sub_form_bool('auto_favorites', True)
     auto_process = _sub_form_bool('auto_process', True)
@@ -249,6 +253,8 @@ def subscription_set_config():
         cfg['prefer_resolutions'] = prefer_res
         cfg['auto_transfer'] = auto_transfer
         cfg['save_dir_name'] = save_dir_name
+        cfg['save_dir_cid'] = save_dir_cid
+        cfg['save_dir_path'] = save_dir_path
         cfg['auto_discovery'] = auto_discovery
         cfg['auto_favorites'] = auto_favorites
         cfg['auto_process'] = auto_process

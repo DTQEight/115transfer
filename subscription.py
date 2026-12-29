@@ -1580,19 +1580,38 @@ def add_manual_movie(tmdb_id: int, subscribe: bool = False) -> Dict[str, Any]:
 
 def cancel_subscription(sub_id: int) -> Dict[str, Any]:
     now_str = _now_str()
+    tid = 0
+    title = ''
     with _db() as conn:
         row = conn.execute('SELECT * FROM subscriptions WHERE id=?', (sub_id,)).fetchone()
         if not row:
             return {'success': False, 'message': '订阅不存在'}
-        if row['status'] not in ('pending', 'waiting_release'):
-            return {'success': False, 'message': '仅未转存的订阅可以手动取消'}
+        tid = int(row['tmdb_id'])
+        title = str(row['title'] or '')
+        if row['status'] == 'cancelled':
+            return {'success': True, 'message': '已删除订阅，恢复为未订阅状态'}
+        if row['status'] not in ('pending', 'waiting_release', 'transferred'):
+            return {'success': False, 'message': '已完成入库的订阅不可删除'}
         conn.execute("UPDATE subscriptions SET status='cancelled', updated_at=? WHERE id=?",
                      (now_str, sub_id))
-        _add_event(conn, sub_id, int(row['tmdb_id']), 'cancelled',
-                   f'手动取消订阅「{row["title"]}」')
+        _add_event(conn, sub_id, tid, 'cancelled',
+                   f'手动删除订阅「{title}」，恢复为未订阅状态')
         conn.execute("UPDATE discovery_items SET status='active', updated_at=? WHERE tmdb_id=?",
-                     (now_str, int(row['tmdb_id'])))
-    return {'success': True, 'message': '已取消订阅'}
+                     (now_str, tid))
+    # 同时取消 Emby 占位库收藏，避免收藏轮询把已删除的订阅重新创建
+    try:
+        cfg = emby.get_config()
+        base_url = (cfg.get('base_url') or '').strip()
+        api_key = emby.get_api_key(cfg)
+        if base_url and api_key:
+            lib_id, err = emby.resolve_discover_library_id(cfg)
+            if not err and lib_id:
+                removed = emby.remove_favorite_by_tmdb(tid, lib_id, base_url, api_key)
+                if removed:
+                    logger.info(f'[订阅删除] 已取消 Emby 占位库收藏: {title} (tmdb={tid})')
+    except Exception as e:
+        logger.warning(f'[订阅删除] 取消 Emby 收藏失败（可能被收藏轮询重新订阅）: {e}')
+    return {'success': True, 'message': '已删除订阅，恢复为未订阅状态'}
 
 
 def subscribe_discovery_item(tmdb_id: int) -> Dict[str, Any]:

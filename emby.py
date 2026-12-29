@@ -345,6 +345,42 @@ def get_favorites_in_library(user_id: str, library_id: str,
     return [it for it in items if it.get('is_favorite')], None
 
 
+def remove_favorite_by_tmdb(tmdb_id: int, library_id: str,
+                            base_url: str, api_key: str) -> int:
+    """取消占位库中指定 TMDB 影片在所有用户下的收藏，避免收藏轮询重新订阅"""
+    if not base_url or not api_key or not library_id:
+        return 0
+    users, err = get_users(base_url, api_key)
+    if err:
+        logger.warning(f'[Emby] 取消收藏时获取用户失败: {err}')
+        return 0
+    removed = 0
+    target = str(tmdb_id)
+    for u in users:
+        uid = u.get('id') or ''
+        if not uid:
+            continue
+        favs, ferr = get_favorites_in_library(uid, library_id, base_url, api_key)
+        if ferr:
+            continue
+        for it in favs:
+            if str(it.get('tmdb_id') or '') != target:
+                continue
+            item_id = str(it.get('id') or '')
+            if not item_id:
+                continue
+            try:
+                resp = _request('DELETE', f'/Users/{uid}/FavoriteItems/{item_id}',
+                                base_url, api_key, timeout=10)
+                if resp.status_code in (200, 204):
+                    removed += 1
+                else:
+                    logger.warning(f'[Emby] 取消收藏返回状态码 {resp.status_code}: user={uid} item={item_id}')
+            except Exception as e:
+                logger.warning(f'[Emby] 取消收藏失败: user={uid} item={item_id} err={e}')
+    return removed
+
+
 def _get_items_in_library_for_user(user_id: str, library_id: str,
                                    base_url: str, api_key: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     params = {

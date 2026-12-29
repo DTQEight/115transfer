@@ -682,9 +682,10 @@
                 let ops = '';
                 if (s.status === 'pending' || s.status === 'waiting_release') {
                     ops = '<button class="btn btn-outline-primary btn-sm me-1" onclick="retrySub(' + s.id + ')">重试</button>' +
-                          '<button class="btn btn-outline-danger btn-sm" onclick="cancelSub(' + s.id + ')">取消</button>';
+                          '<button class="btn btn-outline-danger btn-sm" onclick="cancelSub(' + s.id + ')">删除</button>';
                 } else if (s.status === 'transferred') {
-                    ops = '<span class="text-muted small">' + (s.candidate_source === 'mp' ? 'qB 下载' : '等待入库') + '</span>';
+                    ops = '<button class="btn btn-outline-danger btn-sm me-1" onclick="cancelSub(' + s.id + ')">删除订阅</button>' +
+                          '<span class="text-muted small">' + (s.candidate_source === 'mp' ? 'qB 下载' : '等待入库') + '</span>';
                 } else if (s.status === 'completed') {
                     ops = '<span class="text-success small">' + escapeHtml(s.completed_at || '') + '</span>';
                 }
@@ -759,7 +760,10 @@
         postSubAction('/subscriptions/process', '已开始处理订阅', 'force=' + (force ? '1' : '0'));
     }
     function retrySub(id) { postSubAction('/subscriptions/' + id + '/retry', '已触发重试'); }
-    function cancelSub(id) { postSubAction('/subscriptions/' + id + '/cancel', '已取消'); }
+    function cancelSub(id) {
+        if (!confirm('删除该订阅？删除后恢复为未订阅状态。')) return;
+        postSubAction('/subscriptions/' + id + '/cancel', '已删除订阅');
+    }
 
     async function refreshAll() {
         await loadSubConfig();

@@ -136,12 +136,28 @@
             <input type="search" class="form-control" id="wallSearchInput" placeholder="搜索全部电影（TMDB），回车确认" autocomplete="off" oninput="if(!this.value.trim() && _searchMode){exitSearchMode();}" onkeydown="if(event.key==='Enter'){globalSearch();}">
             <button class="btn btn-primary" type="button" onclick="globalSearch()"><i class="bi bi-search me-1"></i>搜索</button>
         </div>
+        <button class="btn btn-outline-primary btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#ptSearchCard" title="PT 站点搜索">
+            <i class="bi bi-globe2 me-1"></i>PT 搜索
+        </button>
         <button class="btn btn-outline-secondary btn-sm" type="button" onclick="loadWall()" title="刷新">
             <i class="bi bi-arrow-clockwise"></i>
         </button>
         <a class="btn btn-outline-secondary btn-sm" href="/subscriptions/settings" title="订阅设置">
             <i class="bi bi-gear"></i>
         </a>
+    </div>
+</div>
+
+<div class="collapse mb-3" id="ptSearchCard">
+    <div class="card">
+        <div class="card-body">
+            <div class="fw-medium mb-2"><i class="bi bi-globe2 me-1"></i>PT 站点搜索（MoviePilot）<span class="text-muted small fw-normal ms-2">按站点分类展示结果，可直接下载到 qBittorrent</span></div>
+            <div class="input-group input-group-sm mb-2">
+                <input type="text" id="ptSearchKeyword" class="form-control form-control-sm" placeholder="输入电影名称（中文或英文）" onkeydown="if(event.key==='Enter'){searchPtSites();}">
+                <button class="btn btn-primary btn-sm" id="btnPtSearch" type="button" onclick="searchPtSites()"><i class="bi bi-search me-1"></i>PT 搜索</button>
+            </div>
+            <div id="ptSearchResult"></div>
+        </div>
     </div>
 </div>
 
@@ -277,10 +293,10 @@
         if (!sub) return out;
         if (sub.status === 'pending') {
             out.label = '搜索中'; out.cls = 'st-sub';
-            out.heart = '<button class="wall-heart active" type="button" title="取消订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
+            out.heart = '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
         } else if (sub.status === 'waiting_release') {
             out.label = '待上映'; out.cls = 'st-wait';
-            out.heart = '<button class="wall-heart active" type="button" title="取消订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
+            out.heart = '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
         } else if (sub.status === 'transferred') {
             if (sub.candidate_source === 'mp') {
                 const qi = qbCardInfo(sub);
@@ -292,7 +308,7 @@
             } else {
                 out.label = '已转存 115'; out.cls = 'st-sub';
             }
-            out.heart = '<span class="wall-heart disabled" title="已提交下载，等待入库"><i class="bi bi-hourglass-split"></i></span>';
+            out.heart = '<button class="wall-heart active" type="button" title="删除订阅" onclick="unsubscribeWall(' + sub.id + ')"><i class="bi bi-heart-fill"></i></button>';
         } else if (sub.status === 'completed') {
             out.label = '已完成'; out.cls = 'st-done';
             out.heart = '<span class="wall-heart disabled" title="已入库"><i class="bi bi-check-lg"></i></span>';
@@ -576,11 +592,11 @@
     }
 
     async function unsubscribeWall(subId) {
-        if (!confirm('取消订阅这部影片？')) return;
+        if (!confirm('删除这部影片的订阅？删除后将恢复为未订阅状态。')) return;
         try {
             const resp = await apiFetch('/subscriptions/' + subId + '/cancel', { method: 'POST' });
             const r = await resp.json();
-            showToast(r.message || (r.success ? '已取消订阅' : '操作失败'), r.success ? 'success' : 'danger');
+            showToast(r.message || (r.success ? '已删除订阅' : '操作失败'), r.success ? 'success' : 'danger');
             await loadWall();
         } catch (e) {
             showToast('操作失败: ' + e.message, 'danger');

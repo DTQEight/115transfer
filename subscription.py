@@ -5,8 +5,8 @@
    生成占位条目（NFO + 海报 + .strm）写入「待订阅」媒体库目录，并刷新 Emby
 2. sync_favorites: 轮询 Emby 用户在占位库里的收藏，新增收藏 → 创建订阅，
    取消收藏 → 取消尚未转存的订阅
-3. process_pending: 对到期订阅按关键词搜索磁力（本地库 / 2bt0 / Grab4K / 论坛），
-   评分选优后添加 115 离线任务；Emby 真实库出现对应影片后标记完成并移除占位条目
+3. process_pending: 对到期订阅只在 MoviePilot 的 PT 站点搜索，
+   评分选优后把种子直接提交到 qBittorrent 下载；Emby 真实库出现对应影片后标记完成并移除占位条目
 """
 import concurrent.futures
 import copy
@@ -26,7 +26,6 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-import cloud115
 import emby
 
 logger = logging.getLogger('subscription')
@@ -64,7 +63,7 @@ _LIST_SPECS = {
     'now_playing': ('/movie/now_playing', 1),
     'top_rated': ('/movie/top_rated', 1),
 }
-_SOURCE_ORDER = ['grab4k', 'mp', 'bt0', 'local', 'remote']
+_SOURCE_ORDER = ['mp']
 _BAD_TITLE_KEYWORDS = (
     '预告', '花絮', '幕后', '解说', '枪版', '抢先', '偷拍',
     'trailer', 'teaser', 'featurette', 'hdcam', 'camrip', 'hdts', 'telesync',
@@ -881,101 +880,46 @@ def _detect_resolution(title: str) -> str:
 
 
 def _search_one_source(source: str, keyword: str) -> List[Dict[str, Any]]:
+    """订阅只支持 MoviePilot PT 站点搜索，命中后直接用 qBittorrent 下载"""
     out: List[Dict[str, Any]] = []
+    if source != 'mp':
+        return out
     try:
-        if source == 'local':
-            import forum_monitor
-            res = forum_monitor.search_local_magnets(keyword, page=1, page_size=60)
-            for r in (res.get('results') or []):
-                if r.get('magnet'):
-                    out.append({
-                        'title': str(r.get('title') or ''),
-                        'magnet': str(r.get('magnet') or ''),
-                        'source': 'local',
-                        'size': '',
-                        'year': '',
-                    })
-        elif source == 'bt0':
-            import bt0_library
-            if not bt0_library.is_configured():
-                return []
-            res = bt0_library.search(keyword, page=1)
-            for r in (res.get('results') or []):
-                if r.get('magnet'):
-                    out.append({
-                        'title': str(r.get('title') or ''),
-                        'magnet': str(r.get('magnet') or ''),
-                        'source': 'bt0',
-                        'size': str(r.get('size') or ''),
-                        'year': '',
-                    })
-        elif source == 'grab4k':
-            import grab4k
-            if not grab4k.is_available():
-                return []
-            res = grab4k.search(keyword, limit=80)
-            for r in (res.get('results') or []):
-                if r.get('magnet'):
-                    out.append({
-                        'title': str(r.get('title') or r.get('name') or ''),
-                        'magnet': str(r.get('magnet') or ''),
-                        'source': 'grab4k',
-                        'size': str(r.get('size') or ''),
-                        'year': str(r.get('year') or ''),
-                    })
-        elif source == 'mp':
-            import moviepilot
-            import qbittorrent
-            if not moviepilot.is_configured():
-                return []
-            if not qbittorrent.is_configured():
-                logger.warning('[订阅搜索] MoviePilot PT 来源需要先配置 qBittorrent，本次跳过')
-                return []
-            for ti in moviepilot.search_title(keyword, mtype='movie', page=1):
-                title = str(ti.get('title') or '').strip()
-                if not title:
-                    continue
+        import moviepilot
+        import qbittorrent
+        if not moviepilot.is_configured():
+            logger.warning('[订阅搜索] MoviePilot 未启用或未配置，本次跳过')
+            return out
+        if not qbittorrent.is_configured():
+            logger.warning('[订阅搜索] 需要先配置 qBittorrent，本次跳过')
+            return out
+        for ti in moviepilot.search_title(keyword, mtype='movie', page=1):
+            title = str(ti.get('title') or '').strip()
+            if not title:
+                continue
+            size_gb = 0.0
+            try:
+                size_gb = float(ti.get('size') or 0) / (1024 ** 3)
+            except (TypeError, ValueError):
                 size_gb = 0.0
-                try:
-                    size_gb = float(ti.get('size') or 0) / (1024 ** 3)
-                except (TypeError, ValueError):
-                    size_gb = 0.0
-                out.append({
-                    'title': title,
-                    'description': str(ti.get('description') or ''),
-                    'magnet': '',
-                    'source': 'mp',
-                    'size': f'{size_gb:.2f} GB' if size_gb > 0 else '',
-                    'year': '',
-                    'needs_magnet': True,
-                    'enclosure': str(ti.get('enclosure') or ''),
-                    'page_url': str(ti.get('page_url') or ''),
-                    'site_name': str(ti.get('site_name') or ''),
-                    'seeders': int(ti.get('seeders') or 0),
-                    'site_cookie': str(ti.get('site_cookie') or ''),
-                    'site_ua': str(ti.get('site_ua') or ''),
-                    'site_proxy': bool(ti.get('site_proxy')),
-                })
-        elif source == 'remote':
-            import baidu_forum
-            res = baidu_forum.search(keyword, page=1)
-            threads = (res.get('results') or [])[:8]
-            if threads:
-                tids = [str(t.get('tid')) for t in threads if t.get('tid')]
-                title_by_tid = {str(t.get('tid')): str(t.get('title') or '') for t in threads}
-                got = baidu_forum.batch_get_magnets(tids, max_workers=4) if tids else {}
-                for m in (got.get('success') or []):
-                    if m.get('magnet'):
-                        tid = str(m.get('tid') or '')
-                        out.append({
-                            'title': title_by_tid.get(tid) or str(m.get('name') or ''),
-                            'magnet': str(m.get('magnet') or ''),
-                            'source': 'remote',
-                            'size': '',
-                            'year': '',
-                        })
+            out.append({
+                'title': title,
+                'description': str(ti.get('description') or ''),
+                'magnet': '',
+                'source': 'mp',
+                'size': f'{size_gb:.2f} GB' if size_gb > 0 else '',
+                'year': '',
+                'needs_magnet': True,
+                'enclosure': str(ti.get('enclosure') or ''),
+                'page_url': str(ti.get('page_url') or ''),
+                'site_name': str(ti.get('site_name') or ''),
+                'seeders': int(ti.get('seeders') or 0),
+                'site_cookie': str(ti.get('site_cookie') or ''),
+                'site_ua': str(ti.get('site_ua') or ''),
+                'site_proxy': bool(ti.get('site_proxy')),
+            })
     except Exception as e:
-        logger.warning(f'[订阅搜索] 来源 {source} 关键词「{keyword}」搜索失败: {e}')
+        logger.warning(f'[订阅搜索] MoviePilot PT 关键词「{keyword}」搜索失败: {e}')
     return out
 
 
@@ -987,14 +931,16 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
             keywords.append(k)
     if not keywords:
         return None, 0, '缺少片名'
-    sources = [s for s in (cfg.get('search_sources') or []) if s in _SOURCE_ORDER]
-    if not sources:
-        return None, 0, '未启用任何搜索来源'
+    import moviepilot
+    import qbittorrent
+    if not moviepilot.is_configured():
+        return None, 0, '未启用或未配置 MoviePilot PT'
+    if not qbittorrent.is_configured():
+        return None, 0, '未配置 qBittorrent'
 
-    tasks = [(src, kw) for src in sources for kw in keywords]
     raw: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
-        futures = [pool.submit(_search_one_source, src, kw) for src, kw in tasks]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(keywords))) as pool:
+        futures = [pool.submit(_search_one_source, 'mp', kw) for kw in keywords]
         for fut in concurrent.futures.as_completed(futures):
             try:
                 raw.extend(fut.result() or [])
@@ -1004,16 +950,10 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
     seen = set()
     uniq: List[Dict[str, Any]] = []
     for c in raw:
-        magnet = (c.get('magnet') or '').strip()
-        if not magnet and not c.get('needs_magnet'):
+        key = str(c.get('page_url') or '').strip() or str(c.get('enclosure') or '').strip() or str(c.get('title') or '')
+        if key in seen:
             continue
-        if magnet:
-            h = _extract_infohash(magnet)
-        else:
-            h = 'mp:' + str(c.get('page_url') or c.get('title') or '')
-        if h in seen:
-            continue
-        seen.add(h)
+        seen.add(key)
         uniq.append(c)
 
     targets = [_norm_text(sub.get('title') or ''), _norm_text(sub.get('original_title') or '')]
@@ -1033,60 +973,25 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
             res_score = len(prefer) - prefer.index(res)
         else:
             res_score = 0
-        try:
-            src_idx = _SOURCE_ORDER.index(c.get('source') or '')
-            src_score = len(_SOURCE_ORDER) - src_idx
-        except ValueError:
-            src_score = 0
         size_gb = _parse_size_gb(str(c.get('size') or '') + ' ' + title)
-        score = (res_score, src_score, size_gb, len(title))
+        score = (res_score, size_gb, len(title))
         scored.append((score, dict(c)))
     if not scored:
-        return None, len(uniq), '未找到标题匹配的可用磁力资源'
+        return None, len(uniq), '未找到标题匹配的 PT 资源'
     scored.sort(key=lambda x: x[0], reverse=True)
-    import moviepilot
     for score, cand in scored:
-        if cand.get('source') == 'mp':
-            try:
-                prepared = moviepilot.prepare_torrent(cand)
-            except Exception as e:
-                logger.warning(f'[订阅搜索] PT 种子获取失败: {e}')
-                prepared = {}
-            if prepared:
-                cand['torrent_bytes'] = prepared['bytes']
-                cand['infohash'] = prepared['infohash']
-                cand['magnet'] = prepared['magnet']
-                cand['_score'] = score
-                return cand, len(uniq), ''
-            continue
-        if cand.get('magnet'):
+        try:
+            prepared = moviepilot.prepare_torrent(cand)
+        except Exception as e:
+            logger.warning(f'[订阅搜索] PT 种子获取失败: {e}')
+            prepared = {}
+        if prepared:
+            cand['torrent_bytes'] = prepared['bytes']
+            cand['infohash'] = prepared['infohash']
+            cand['magnet'] = prepared['magnet']
             cand['_score'] = score
             return cand, len(uniq), ''
     return None, len(uniq), '匹配到 PT 资源但种子文件获取失败'
-
-
-def _get_save_dir(cfg: Dict[str, Any]) -> Optional[str]:
-    dir_name = str(cfg.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
-    try:
-        root_cid, _root_name = cloud115.get_default_save_path()
-        if not root_cid or str(root_cid) == '0':
-            return None
-        ok, _msg, items = cloud115.list_files(str(root_cid), show_dir=1)
-        if ok:
-            for it in items:
-                if it.get('type') == 'dir' and it.get('name') == dir_name:
-                    return it.get('cid')
-        ok, _msg = cloud115.create_dir(str(root_cid), dir_name)
-        if ok:
-            ok2, _msg2, items2 = cloud115.list_files(str(root_cid), show_dir=1)
-            if ok2:
-                for it in items2:
-                    if it.get('type') == 'dir' and it.get('name') == dir_name:
-                        return it.get('cid')
-        return str(root_cid)
-    except Exception as e:
-        logger.warning(f'[订阅转存] 获取订阅目录失败，使用默认保存目录: {e}')
-        return None
 
 
 def _next_retry(attempts: int) -> str:
@@ -1197,7 +1102,7 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
 
             if not auto_transfer:
                 conn.execute("UPDATE subscriptions SET last_error=?, updated_at=? WHERE id=?",
-                             ('自动转存已关闭', now_str, sub_id))
+                             ('自动下载已关闭', now_str, sub_id))
                 continue
 
             best, count, err_msg = _search_best_candidate(sub, cfg)
@@ -1214,42 +1119,34 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 failed += 1
                 continue
 
-            is_mp = (best.get('source') == 'mp')
-            save_path_id = None
-            if is_mp:
-                import qbittorrent
-                qb_cfg = qbittorrent.get_config()
-                ok, msg = qbittorrent.add_torrent_bytes(
-                    best.get('torrent_bytes') or b'',
-                    infohash=str(best.get('infohash') or ''),
-                    filename=(str(best.get('infohash') or 'subscription') + '.torrent'),
-                )
-                via_desc = f'qBittorrent 下载（目录 {qb_cfg.get("save_path") or ""}）'
-            else:
-                save_path_id = _get_save_dir(cfg)
-                ok, msg = cloud115.add_offline_task(best['magnet'], save_path_id=save_path_id)
-                via_desc = '115 离线下载'
+            import qbittorrent
+            qb_cfg = qbittorrent.get_config()
+            ok, msg = qbittorrent.add_torrent_bytes(
+                best.get('torrent_bytes') or b'',
+                infohash=str(best.get('infohash') or ''),
+                filename=(str(best.get('infohash') or 'subscription') + '.torrent'),
+            )
+            via_desc = f'qBittorrent 下载（目录 {qb_cfg.get("save_path") or ""}）'
             if ok:
-                magnet_hash = best.get('infohash') or _extract_infohash(best['magnet'])
+                magnet_hash = best.get('infohash') or _extract_infohash(best.get('magnet') or '')
                 conn.execute(
                     "UPDATE subscriptions SET status='transferred', magnet=?, magnet_hash=?, "
-                    "candidate_title=?, candidate_source=?, save_path_id=?, last_error='', updated_at=? WHERE id=?",
-                    (best.get('magnet') or '', magnet_hash, best.get('title') or '', best.get('source') or '',
-                     str(save_path_id or ''), now_str, sub_id),
+                    "candidate_title=?, candidate_source='mp', save_path_id='', last_error='', updated_at=? WHERE id=?",
+                    (best.get('magnet') or '', magnet_hash, best.get('title') or '', now_str, sub_id),
                 )
                 _add_event(conn, sub_id, tid, 'transferred',
-                           f'「{sub["title"]}」命中资源「{best.get("title")}」'
-                           f'（来源:{best.get("source")}），已添加到 {via_desc}')
+                           f'「{sub["title"]}」命中 PT 资源「{best.get("title")}」'
+                           f'（站点:{best.get("site_name") or ""}），已添加到 {via_desc}')
                 try:
                     import transfer_history
                     transfer_history.add_record(
                         movie_id='', page='', movie_name=sub.get('title') or '',
-                        magnet=best['magnet'], success=True, message=msg, source='subscription',
+                        magnet=best.get('magnet') or '', success=True, message=msg, source='subscription',
                     )
                 except Exception:
                     pass
                 transferred += 1
-                logger.info(f'[订阅转存] 「{sub["title"]}」转存成功: {best.get("title")}')
+                logger.info(f'[订阅下载] 「{sub["title"]}」已提交 qBittorrent: {best.get("title")}')
             else:
                 new_attempts = int(sub.get('attempts') or 0) + 1
                 next_run = _next_retry(new_attempts)
@@ -1258,7 +1155,7 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                     (new_attempts, msg, next_run, now_str, sub_id),
                 )
                 _add_event(conn, sub_id, tid, 'transfer_failed',
-                           f'「{sub["title"]}」转存失败: {msg}，第{new_attempts}次尝试，下次重试 {next_run}')
+                           f'「{sub["title"]}」提交 qBittorrent 失败: {msg}，第{new_attempts}次尝试，下次重试 {next_run}')
                 failed += 1
 
     if removed_placeholders:
@@ -1266,7 +1163,7 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
         if not ok:
             logger.warning(f'[订阅处理] 移除占位后刷新 Emby 失败: {rmsg}')
 
-    summary = (f'订阅处理完成：完成入库{completed}，新增转存{transferred}，'
+    summary = (f'订阅处理完成：完成入库{completed}，新增下载{transferred}，'
                f'未命中/失败{failed}')
     logger.info(f'[订阅处理] {summary}')
     return {

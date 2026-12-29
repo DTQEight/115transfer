@@ -44,7 +44,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'max_items': 120,
     'lists': ['trending', 'popular', 'upcoming', 'top_rated', 'now_playing'],
     # 搜索来源与画质偏好
-    'search_sources': ['local', 'bt0', 'grab4k'],
+    'search_sources': ['mp'],
     'prefer_resolutions': ['2160p', '1080p', '720p'],
     'auto_transfer': True,
     'save_dir_name': '订阅待整理',

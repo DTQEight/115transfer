@@ -14,7 +14,7 @@ from core import *
 bp = Blueprint('subscription', __name__)
 
 _SUB_LISTS_ALLOWED = ('trending', 'popular', 'upcoming', 'now_playing', 'top_rated')
-_SUB_SOURCES_ALLOWED = ('local', 'bt0', 'grab4k', 'remote', 'mp')
+_SUB_SOURCES_ALLOWED = ('mp',)
 _SUB_RES_ALLOWED = ('2160p', '1080p', '720p', '480p')
 
 
@@ -117,10 +117,9 @@ def subscription_get_config():
         'placeholder_video_hint': request.host_url.rstrip('/') + '/static/placeholder/coming_soon.mp4',
         'max_items': cfg.get('max_items', 120),
         'lists': cfg.get('lists', []),
-        'search_sources': cfg.get('search_sources', []),
+        'search_sources': ['mp'],
         'prefer_resolutions': cfg.get('prefer_resolutions', []),
         'auto_transfer': bool(cfg.get('auto_transfer', True)),
-        'save_dir_name': cfg.get('save_dir_name', '订阅待整理'),
         'auto_discovery': bool(cfg.get('auto_discovery', True)),
         'auto_favorites': bool(cfg.get('auto_favorites', True)),
         'auto_process': bool(cfg.get('auto_process', True)),
@@ -156,18 +155,15 @@ def subscription_set_config():
     placeholder_video_url = (request.form.get('placeholder_video_url') or '').strip()
     max_items = _sub_clamp_int('max_items', 120, 10, 500)
     lists = _sub_csv_list('lists', _SUB_LISTS_ALLOWED)
-    sources = _sub_csv_list('search_sources', _SUB_SOURCES_ALLOWED)
+    sources = ['mp']
     prefer_res = _sub_csv_list('prefer_resolutions', _SUB_RES_ALLOWED)
     if not lists:
         return jsonify({'success': False, 'message': '至少保留一个发现列表'})
-    if not sources:
-        return jsonify({'success': False, 'message': '至少启用一个搜索来源'})
     if not prefer_res:
         prefer_res = list(emby.DEFAULT_CONFIG['prefer_resolutions'])
     real_library_ids = _sub_csv_list('real_library_ids')
     user_ids = _sub_csv_list('user_ids')
     auto_transfer = _sub_form_bool('auto_transfer', True)
-    save_dir_name = (request.form.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
     auto_discovery = _sub_form_bool('auto_discovery', True)
     auto_favorites = _sub_form_bool('auto_favorites', True)
     auto_process = _sub_form_bool('auto_process', True)
@@ -248,7 +244,6 @@ def subscription_set_config():
         cfg['search_sources'] = sources
         cfg['prefer_resolutions'] = prefer_res
         cfg['auto_transfer'] = auto_transfer
-        cfg['save_dir_name'] = save_dir_name
         cfg['auto_discovery'] = auto_discovery
         cfg['auto_favorites'] = auto_favorites
         cfg['auto_process'] = auto_process

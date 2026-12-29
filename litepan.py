@@ -198,7 +198,7 @@ def trigger_branch_scan(save_cid: Optional[str] = None) -> Dict[str, Any]:
             if task.get('is_scanning'):
                 skipped.append(name)
                 continue
-            client.post(f'/admin/strm/tasks/{tid}/run', body={}, params={'mode': 'auto'})
+            client.post(f'/admin/strm/tasks/{tid}/run', body={}, params={'mode': 'branch'})
             triggered.append(name)
         if triggered:
             msg = f'已触发分支扫描: {", ".join(triggered)}'

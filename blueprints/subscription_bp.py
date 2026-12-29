@@ -10,6 +10,7 @@ from flask import Blueprint, Response, abort, jsonify, redirect, render_template
 
 import emby
 import guest_access
+import litepan
 import moviepilot
 import qbittorrent
 import subscription
@@ -551,6 +552,37 @@ def subscription_guest_set_config():
         'message': '分享设置已保存',
         **info,
         'share_url': request.host_url.rstrip('/') + '/share/login',
+    })
+
+
+@bp.route('/subscriptions/litepan_config', methods=['GET'])
+def subscription_litepan_get_config():
+    return jsonify({'success': True, **litepan.get_public_config()})
+
+
+@bp.route('/subscriptions/litepan_config', methods=['POST'])
+def subscription_litepan_set_config():
+    enabled = _sub_form_bool('litepan_enabled', False)
+    base_url = (request.form.get('litepan_base_url') or '').strip()
+    username = (request.form.get('litepan_username') or '').strip()
+    password = (request.form.get('litepan_password') or '').strip()
+    ok, msg = litepan.save_config(enabled, base_url, username, password if password else None)
+    if not ok:
+        return jsonify({'success': False, 'message': msg}), 400
+    connected = False
+    conn_msg = ''
+    if enabled:
+        connected, conn_msg = litepan.test_connection()
+    info = litepan.get_public_config()
+    message = 'LitePan 联动设置已保存'
+    if enabled:
+        message += '；' + (conn_msg if connected else '但连接失败: ' + conn_msg)
+    logger.info(f'[LitePan] 设置已保存 enabled={info["enabled"]} connected={connected} {conn_msg}')
+    return jsonify({
+        'success': True,
+        'message': message,
+        'connected': connected,
+        **info,
     })
 
 

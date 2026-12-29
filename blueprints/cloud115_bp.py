@@ -172,9 +172,19 @@ def _clean_junk_in_dir(cid: str) -> None:
 
 
 def _post_transfer_maintenance(cid: str) -> None:
-    """转存完成后的自动处理：先清理无效小文件（含带前缀的广告文件），再去站点前缀"""
+    """转存完成后的自动处理：先清理无效小文件（含带前缀的广告文件），再去站点前缀；
+    完成后联动 LitePan 执行 STRM 分支扫描"""
     _clean_junk_in_dir(cid)
     _auto_strip_prefixes_in_dir(cid)
+    try:
+        import litepan
+        res = litepan.trigger_branch_scan(cid)
+        if res.get('success'):
+            logger.info(f'[LitePan] cid={cid} {res.get("message")}')
+        elif not res.get('skipped'):
+            logger.warning(f'[LitePan] cid={cid} 联动扫描未执行: {res.get("message")}')
+    except Exception as e:
+        logger.warning(f'[LitePan] cid={cid} 联动扫描异常: {e}')
 
 
 def _resolve_clean_cid(save_path: Optional[str]) -> str:

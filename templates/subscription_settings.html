@@ -305,6 +305,41 @@
 </div>
 
 <div class="card mb-3">
+    <div class="card-header"><i class="bi bi-diagram-3 me-2"></i>LitePan STRM 联动</div>
+    <div class="card-body">
+        <div class="alert alert-info small mb-3">
+            115 转存后的自动清理/去前缀执行时，会登录 LitePan 并触发启用了「分支检查」的 STRM 任务执行分支扫描，自动为新入库影片生成 STRM。
+        </div>
+        <div class="row g-3 align-items-end">
+            <div class="col-12 col-md-2">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="cfgLitePanEnabled">
+                    <label class="form-check-label small" for="cfgLitePanEnabled">启用联动</label>
+                </div>
+            </div>
+            <div class="col-12 col-md-3">
+                <label class="form-label small">LitePan 地址</label>
+                <input type="text" class="form-control form-control-sm" id="cfgLitePanUrl" placeholder="http://192.168.31.52:5211">
+            </div>
+            <div class="col-12 col-md-2">
+                <label class="form-label small">用户名</label>
+                <input type="text" class="form-control form-control-sm" id="cfgLitePanUser" placeholder="LitePan 用户名" autocomplete="off">
+            </div>
+            <div class="col-12 col-md-2">
+                <label class="form-label small">密码</label>
+                <input type="password" class="form-control form-control-sm" id="cfgLitePanPassword" placeholder="留空保持不变" autocomplete="new-password">
+            </div>
+            <div class="col-12 col-md-3">
+                <button class="btn btn-primary btn-sm w-100" type="button" id="btnSaveLitePan" onclick="saveLitePanConfig()">
+                    <i class="bi bi-save me-1"></i>保存并测试连接
+                </button>
+                <div class="form-text" id="cfgLitePanHint">未配置</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
     <div class="card-header"><i class="bi bi-list-check me-2"></i>订阅列表</div>
     <div class="card-body p-0">
         <div class="table-responsive">
@@ -799,6 +834,7 @@
     async function refreshAll() {
         await loadSubConfig();
         await loadGuestConfig();
+        await loadLitePanConfig();
         await loadOverview();
     }
 
@@ -847,6 +883,47 @@
         } else {
             el.select();
             try { document.execCommand('copy'); showToast('分享链接已复制', 'success'); } catch (e) {}
+        }
+    }
+
+    // ==================== LitePan STRM 联动设置 ====================
+    async function loadLitePanConfig() {
+        try {
+            const resp = await apiFetch('/subscriptions/litepan_config');
+            const r = await resp.json();
+            if (!r.success) return;
+            document.getElementById('cfgLitePanEnabled').checked = !!r.enabled;
+            document.getElementById('cfgLitePanUrl').value = r.base_url || '';
+            document.getElementById('cfgLitePanUser').value = r.username || '';
+            document.getElementById('cfgLitePanPassword').value = '';
+            document.getElementById('cfgLitePanHint').textContent = r.password_set ? '密码已设置（留空保持现有密码）' : '尚未设置密码';
+        } catch (e) {
+            // 静默失败
+        }
+    }
+
+    async function saveLitePanConfig() {
+        const enabled = document.getElementById('cfgLitePanEnabled').checked;
+        const baseUrl = document.getElementById('cfgLitePanUrl').value.trim();
+        const username = document.getElementById('cfgLitePanUser').value.trim();
+        const password = document.getElementById('cfgLitePanPassword').value;
+        const btn = document.getElementById('btnSaveLitePan');
+        btn.disabled = true;
+        const params = new URLSearchParams();
+        params.set('litepan_enabled', enabled ? '1' : '0');
+        params.set('litepan_base_url', baseUrl);
+        params.set('litepan_username', username);
+        if (password) params.set('litepan_password', password);
+        try {
+            const resp = await apiFetch('/subscriptions/litepan_config', { method: 'POST', body: params.toString() });
+            const r = await resp.json();
+            const type = r.success ? (enabled && !r.connected ? 'warning' : 'success') : 'danger';
+            showToast(r.message || (r.success ? 'LitePan 联动设置已保存' : '保存失败'), type);
+            if (r.success) await loadLitePanConfig();
+        } catch (e) {
+            showToast('保存失败: ' + e.message, 'danger');
+        } finally {
+            btn.disabled = false;
         }
     }
 

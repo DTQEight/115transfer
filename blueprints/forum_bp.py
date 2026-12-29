@@ -2,6 +2,7 @@
 import concurrent.futures
 import threading
 import time
+import uuid
 
 from apscheduler.triggers.cron import CronTrigger
 from flask import Blueprint, render_template, request, jsonify, Response
@@ -10,6 +11,8 @@ import baidu_forum
 import bt0_library
 import cloud115
 import forum_monitor
+import moviepilot
+import qbittorrent
 import transfer_history
 import wechat_work
 from blueprints.cloud115_bp import _schedule_auto_clean
@@ -291,6 +294,153 @@ def _magnet_from_bt0(title: str) -> Optional[Dict[str, Any]]:
                 'source': 'bt0',
             }
     return None
+
+
+# ===== PT 站点独立搜索 =====
+
+_PT_CACHE: Dict[str, Any] = {}
+_PT_CACHE_LOCK = threading.Lock()
+_PT_CACHE_TTL = 1800
+_PT_CACHE_MAX = 1200
+
+
+def _pt_cache_put(candidate: Dict[str, Any]) -> str:
+    cid = uuid.uuid4().hex[:24]
+    now = time.time()
+    with _PT_CACHE_LOCK:
+        expired = [k for k, v in _PT_CACHE.items() if now - v[0] > _PT_CACHE_TTL]
+        for k in expired:
+            _PT_CACHE.pop(k, None)
+        if len(_PT_CACHE) >= _PT_CACHE_MAX:
+            oldest = sorted(_PT_CACHE.items(), key=lambda kv: kv[1][0])[:200]
+            for k, _ in oldest:
+                _PT_CACHE.pop(k, None)
+        _PT_CACHE[cid] = (now, candidate)
+    return cid
+
+
+def _pt_cache_get(cid: str) -> Optional[Dict[str, Any]]:
+    if not cid:
+        return None
+    with _PT_CACHE_LOCK:
+        item = _PT_CACHE.get(cid)
+        if not item:
+            return None
+        if time.time() - item[0] > _PT_CACHE_TTL:
+            _PT_CACHE.pop(cid, None)
+            return None
+        return item[1]
+
+
+def _fmt_size(num: Any) -> str:
+    try:
+        n = float(num)
+    except (TypeError, ValueError):
+        return ''
+    if n <= 0:
+        return ''
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if n < 1024:
+            return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.2f} {unit}'
+        n /= 1024
+    return f'{n:.2f} PB'
+
+
+def _pt_candidate_free(c: Dict[str, Any]) -> bool:
+    try:
+        dv = c.get('downloadvolumefactor')
+        if dv is not None and float(dv) == 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    vf = str(c.get('volume_factor') or '')
+    return '免费' in vf or 'free' in vf.lower()
+
+
+@bp.route('/baidu/pt_search', methods=['POST'])
+def baidu_pt_search():
+    keyword = (request.form.get('keyword') or '').strip()
+    if not keyword:
+        return jsonify({'success': False, 'message': '请输入搜索关键词'})
+    if len(keyword) > 100:
+        keyword = keyword[:100]
+    if not moviepilot.is_configured():
+        return jsonify({'success': False, 'message': '未启用或未配置 MoviePilot PT 搜索，请先到「订阅 → 设置」中配置'})
+    try:
+        raw = moviepilot.search_title(keyword, mtype='movie', page=1)
+    except Exception as e:
+        logger.error(f'[PT搜索] MoviePilot 搜索失败: {e}')
+        return jsonify({'success': False, 'message': f'PT 搜索失败: {e}'})
+
+    sites: Dict[str, List[Dict[str, Any]]] = {}
+    total = 0
+    for cand in (raw or []):
+        if not isinstance(cand, dict):
+            continue
+        title = str(cand.get('title') or '').strip()
+        if not title:
+            continue
+        site_name = str(cand.get('site_name') or cand.get('site') or '未知站点').strip() or '未知站点'
+        try:
+            seeders = int(cand.get('seeders') or 0)
+        except (TypeError, ValueError):
+            seeders = 0
+        size = str(cand.get('size') or '').strip() or _fmt_size(cand.get('size_bytes'))
+        page_url = str(cand.get('page_url') or '').strip()
+        cid = _pt_cache_put(cand)
+        item = {
+            'cid': cid,
+            'title': title,
+            'site_name': site_name,
+            'size': size,
+            'seeders': seeders,
+            'category': str(cand.get('category') or ''),
+            'description': str(cand.get('description') or '')[:260],
+            'page_url': page_url,
+            'free': _pt_candidate_free(cand),
+        }
+        sites.setdefault(site_name, []).append(item)
+        total += 1
+
+    site_list = [
+        {'site_name': name, 'count': len(items), 'results': items}
+        for name, items in sites.items()
+    ]
+    site_list.sort(key=lambda x: (-x['count'], x['site_name']))
+    logger.info(f'[PT搜索] 关键词「{keyword}」命中 {total} 条，站点 {len(site_list)} 个')
+    return jsonify({
+        'success': True,
+        'keyword': keyword,
+        'total': total,
+        'sites': site_list,
+        'qb_configured': qbittorrent.is_configured(),
+    })
+
+
+@bp.route('/baidu/pt_download', methods=['POST'])
+def baidu_pt_download():
+    cid = (request.form.get('cid') or '').strip()
+    candidate = _pt_cache_get(cid)
+    if not candidate:
+        return jsonify({'success': False, 'message': '搜索结果已过期，请重新搜索后再试'})
+    if not qbittorrent.is_configured():
+        return jsonify({'success': False, 'message': '未配置 qBittorrent，请先到「订阅 → 设置」中配置'})
+    try:
+        prepared = moviepilot.prepare_torrent(candidate)
+    except Exception as e:
+        logger.error(f'[PT搜索] 拉取种子失败: {e}')
+        return jsonify({'success': False, 'message': f'拉取 PT 种子失败: {e}'})
+    if not prepared or not prepared.get('bytes'):
+        return jsonify({'success': False, 'message': '拉取 PT 种子失败，请检查站点 Cookie、代理或稍后重试'})
+    ok, msg = qbittorrent.add_torrent_bytes(
+        prepared.get('bytes') or b'',
+        infohash=str(prepared.get('infohash') or ''),
+        filename=(str(prepared.get('infohash') or 'pt') + '.torrent'),
+    )
+    if ok:
+        logger.info(f'[PT搜索] 已提交 qBittorrent: {candidate.get("title")} '
+                    f'({candidate.get("site_name") or ""})')
+    return jsonify({'success': ok, 'message': msg})
 
 
 def _resolve_magnet(tid: str, title: str = '') -> Dict[str, Any]:

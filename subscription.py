@@ -5,8 +5,8 @@
    生成占位条目（NFO + 海报 + .strm）写入「待订阅」媒体库目录，并刷新 Emby
 2. sync_favorites: 轮询 Emby 用户在占位库里的收藏，新增收藏 → 创建订阅，
    取消收藏 → 取消尚未转存的订阅
-3. process_pending: 对到期订阅并行搜索（MoviePilot PT / 2bt0 / 本地库 / 论坛），
-   评分选优后 PT 种子提交 qBittorrent 下载，其余磁力直接转存 115；Emby 真实库出现对应影片后标记完成并移除占位条目
+3. process_pending: 对到期订阅仅在本地库匹配资源，命中磁力直接转存 115；无资源时可通过企业微信提醒。
+   PT 站点搜索已独立到搜索页；Emby 真实库出现对应影片后标记完成并移除占位条目
 """
 import concurrent.futures
 import copy
@@ -984,9 +984,8 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
             keywords.append(k)
     if not keywords:
         return None, 0, '缺少片名'
-    sources = [s for s in (cfg.get('search_sources') or []) if s in _SOURCE_ORDER]
-    if not sources:
-        return None, 0, '未启用任何搜索来源'
+    # 订阅统一只匹配本地库；PT 站点搜索独立到搜索页
+    sources = ['local']
 
     tasks = [(src, kw) for src in sources for kw in keywords]
     raw: List[Dict[str, Any]] = []
@@ -1146,6 +1145,19 @@ def _parse_rel_dt(s: str) -> Optional[datetime]:
         return None
 
 
+def _wechat_notify_configured() -> bool:
+    try:
+        import wechat_work
+        wc = wechat_work.load_config()
+        return bool(
+            str(wc.get('corpid') or '').strip()
+            and str(wc.get('corpsecret') or '').strip()
+            and str(wc.get('agentid') or '').strip()
+        )
+    except Exception:
+        return False
+
+
 def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
     cfg = emby.get_config()
     base_url = (cfg.get('base_url') or '').strip()
@@ -1178,6 +1190,8 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
     removed_placeholders = False
     grace_days = int(cfg.get('release_grace_days') or 7)
     auto_transfer = bool(cfg.get('auto_transfer', True))
+    notify_no_resource = bool(cfg.get('notify_no_resource', True)) and _wechat_notify_configured()
+    no_resource_notices: List[Dict[str, Any]] = []
 
     with _db() as conn:
         # 1) 入库检测：真实媒体库出现即完成，并移除占位
@@ -1255,6 +1269,21 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 _add_event(conn, sub_id, tid, 'search_miss',
                            f'「{sub["title"]}」搜索未命中（候选{count}条，{err_msg or "无匹配"}），'
                            f'第{new_attempts}次尝试，下次重试 {next_run}')
+                if notify_no_resource:
+                    cutoff = _fmt(now - timedelta(hours=12))
+                    recent_notify = conn.execute(
+                        "SELECT 1 FROM subscription_events WHERE subscription_id=? "
+                        "AND event='no_resource_notify' AND created_at>=? LIMIT 1",
+                        (sub_id, cutoff),
+                    ).fetchone()
+                    if recent_notify is None:
+                        no_resource_notices.append({
+                            'subscription_id': sub_id,
+                            'tmdb_id': tid,
+                            'title': sub.get('title') or '',
+                            'year': sub.get('year') or '',
+                            'error': err_msg or '未找到匹配资源',
+                        })
                 failed += 1
                 continue
 
@@ -1304,6 +1333,31 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 _add_event(conn, sub_id, tid, 'transfer_failed',
                            f'「{sub["title"]}」转存/下载提交失败: {msg}，第{new_attempts}次尝试，下次重试 {next_run}')
                 failed += 1
+
+    if no_resource_notices:
+        try:
+            import wechat_work
+            sent_count = 0
+            for start in range(0, len(no_resource_notices), 8):
+                batch = no_resource_notices[start:start + 8]
+                lines = [f'- 《{n["title"]}》({n["year"]})：{n["error"]}' for n in batch]
+                content = ('【115Transfer】订阅本地库无资源提醒\n'
+                           f'以下 {len(batch)} 部影片在本地库未匹配到可用资源：\n'
+                           + '\n'.join(lines) +
+                           '\n可到网页「搜索 → PT 站点搜索」手动查找。')
+                sent, send_msg = wechat_work.send_wechat_message(content)
+                if not sent:
+                    logger.warning(f'[订阅提醒] 无资源提醒发送失败: {send_msg}')
+                    continue
+                sent_count += len(batch)
+                with _db() as conn:
+                    for n in batch:
+                        _add_event(conn, n['subscription_id'], n['tmdb_id'], 'no_resource_notify',
+                                   f'「{n["title"]}」本地库无资源，已发送企业微信提醒')
+            if sent_count:
+                logger.info(f'[订阅提醒] 已发送无资源提醒 {sent_count} 条')
+        except Exception as e:
+            logger.warning(f'[订阅提醒] 无资源提醒发送异常: {e}')
 
     if removed_placeholders:
         ok, rmsg = emby.refresh_library(base_url, api_key)

@@ -141,7 +141,7 @@ def subscription_get_config():
         'placeholder_video_hint': request.host_url.rstrip('/') + '/static/placeholder/coming_soon.mp4',
         'max_items': cfg.get('max_items', 120),
         'lists': cfg.get('lists', []),
-        'search_sources': [s for s in (cfg.get('search_sources') or []) if s in _SUB_SOURCES_ALLOWED] or ['local', 'bt0', 'remote', 'mp'],
+        'search_sources': ['local'],
         'prefer_resolutions': cfg.get('prefer_resolutions', []),
         'match_keywords': cfg.get('match_keywords', []),
         'match_include_keywords': cfg.get('match_include_keywords', []),
@@ -150,6 +150,7 @@ def subscription_get_config():
         'match_max_size_gb': cfg.get('match_max_size_gb', 0),
         'match_min_seeders': cfg.get('match_min_seeders', 0),
         'auto_transfer': bool(cfg.get('auto_transfer', True)),
+        'notify_no_resource': bool(cfg.get('notify_no_resource', True)),
         'save_dir_name': cfg.get('save_dir_name', '订阅待整理'),
         'save_dir_cid': cfg.get('save_dir_cid', ''),
         'save_dir_path': cfg.get('save_dir_path', ''),
@@ -188,12 +189,11 @@ def subscription_set_config():
     placeholder_video_url = (request.form.get('placeholder_video_url') or '').strip()
     max_items = _sub_clamp_int('max_items', 120, 10, 500)
     lists = _sub_csv_list('lists', _SUB_LISTS_ALLOWED)
-    sources = _sub_csv_list('search_sources', _SUB_SOURCES_ALLOWED)
+    # 订阅统一只匹配本地库；PT 站点搜索已独立为搜索页的单独功能
+    sources = ['local']
     prefer_res = _sub_csv_list('prefer_resolutions', _SUB_RES_ALLOWED)
     if not lists:
         return jsonify({'success': False, 'message': '至少保留一个发现列表'})
-    if not sources:
-        return jsonify({'success': False, 'message': '至少启用一个搜索来源'})
     if not prefer_res:
         prefer_res = list(emby.DEFAULT_CONFIG['prefer_resolutions'])
     real_library_ids = _sub_csv_list('real_library_ids')
@@ -207,6 +207,7 @@ def subscription_set_config():
         return jsonify({'success': False, 'message': '自定义匹配规则：最大体积不能小于最小体积'})
     match_min_seeders = _sub_clamp_int('match_min_seeders', 0, 0, 100000)
     auto_transfer = _sub_form_bool('auto_transfer', True)
+    notify_no_resource = _sub_form_bool('notify_no_resource', True)
     save_dir_name = (request.form.get('save_dir_name') or '订阅待整理').strip() or '订阅待整理'
     save_dir_cid = (request.form.get('save_dir_cid') or '').strip()
     save_dir_path = (request.form.get('save_dir_path') or '').strip()
@@ -296,6 +297,7 @@ def subscription_set_config():
         cfg['match_max_size_gb'] = match_max_size
         cfg['match_min_seeders'] = match_min_seeders
         cfg['auto_transfer'] = auto_transfer
+        cfg['notify_no_resource'] = notify_no_resource
         cfg['save_dir_name'] = save_dir_name
         cfg['save_dir_cid'] = save_dir_cid
         cfg['save_dir_path'] = save_dir_path

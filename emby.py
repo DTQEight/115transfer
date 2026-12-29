@@ -44,7 +44,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'max_items': 120,
     'lists': ['trending', 'popular', 'upcoming', 'top_rated', 'now_playing'],
     # 搜索来源与画质偏好
-    'search_sources': ['local', 'bt0', 'remote', 'mp'],
+    # 订阅统一只匹配本地库；PT 站点搜索独立到搜索页
+    'search_sources': ['local'],
     'prefer_resolutions': ['2160p', '1080p', '720p'],
     # 自定义匹配规则
     'match_keywords': [],
@@ -57,6 +58,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'match_max_size_gb': 0,
     'match_min_seeders': 0,
     'auto_transfer': True,
+    # 本地库无资源时通过企业微信提醒（同一订阅 12 小时内不重复）
+    'notify_no_resource': True,
     'save_dir_name': '订阅待整理',
     'save_dir_cid': '',
     'save_dir_path': '',

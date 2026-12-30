@@ -377,10 +377,32 @@ def _collect_mp_catalog_raw_items(cfg: Dict[str, Any], max_items: int) -> Option
     def _cat_mt(it: Dict[str, Any]) -> str:
         return 'tv' if str(it.get('media_type') or it.get('type') or '').lower() in ('tv', 'series') else 'movie'
 
+    # 豆瓣 TOP250 是完整榜单（共 250 部），分类首屏只返回前 20 部，其余分页一并纳入占位同步
+    top250_raw: List[Dict[str, Any]] = []
+    for page in range(2, 20):
+        try:
+            page_raw = _catalog_fetch_raw('douban_movie_top250', page)
+        except Exception as e:
+            logger.warning(f'[订阅发现库] 拉取豆瓣TOP250第{page}页失败: {e}')
+            break
+        if not page_raw:
+            break
+        top250_raw.extend(page_raw)
+        if len(page_raw) < 20:
+            break
+    extra_lists: List[List[Dict[str, Any]]] = []
+    if top250_raw:
+        with _CATALOG_TMDB_LOCK:
+            tmdb_map = _catalog_tmdb_map_read()
+        real_ids, real_title_years = _get_catalog_real_library_info()
+        extra_lists.append(_catalog_normalize_items(top250_raw, tmdb_map, real_ids, real_title_years))
+
     catalog_items: List[Dict[str, Any]] = []
     seen_keys = set()
-    for cat in (overview.get('categories') or []):
-        for it in (cat.get('items') or []):
+    item_lists = [(cat.get('items') or []) for cat in (overview.get('categories') or [])]
+    item_lists.extend(extra_lists)
+    for items in item_lists:
+        for it in items:
             mt = _cat_mt(it)
             tid = it.get('tmdb_id')
             if tid and int(tid) > 0:

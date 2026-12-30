@@ -282,6 +282,7 @@
     var _catDetailPage = 1;
     var _catDetailHasMore = false;
     var _catDetailLoading = false;
+    var _catDetailAutoLoading = false;
     var _catalogItemMap = {};
     var _catalogKeySeq = 0;
 
@@ -746,6 +747,7 @@
         _catDetailPage = 1;
         _catDetailHasMore = cat ? !!cat.has_more : false;
         _catDetailLoading = false;
+        _catDetailAutoLoading = false;
         applyWallView();
         if (!cat) {
             loadCategoryDetailPage(1, true);
@@ -753,6 +755,31 @@
         }
         if (!_catDetailItems.length) {
             loadCategoryDetailPage(1, true);
+            return;
+        }
+        if (key === 'mp_douban_top250' && _catDetailHasMore) {
+            autoLoadCategoryDetail();
+        }
+    }
+
+    async function autoLoadCategoryDetail() {
+        if (_catDetailAutoLoading) return;
+        const key = _categoryDetailKey;
+        _catDetailAutoLoading = true;
+        renderCategoryDetail();
+        let guard = 0;
+        try {
+            while (_categoryDetailKey === key && _catDetailHasMore && guard < 30) {
+                const prev = _catDetailPage;
+                await loadCategoryDetailPage(prev + 1, false);
+                if (_categoryDetailKey !== key || _catDetailPage <= prev) break;
+                guard++;
+            }
+        } finally {
+            if (_categoryDetailKey === key) {
+                _catDetailAutoLoading = false;
+                renderCategoryDetail();
+            }
         }
     }
 
@@ -761,6 +788,7 @@
         _catDetailItems = [];
         _catDetailPage = 1;
         _catDetailHasMore = false;
+        _catDetailAutoLoading = false;
         applyWallView();
     }
 
@@ -778,6 +806,13 @@
         empty.style.display = 'none';
         grid.innerHTML = _catDetailItems.map(catalogCardHtml).join('');
         more.style.display = _catDetailHasMore ? '' : 'none';
+        const btn = document.getElementById('btnCatDetailMore');
+        if (btn) {
+            btn.disabled = _catDetailAutoLoading || _catDetailLoading;
+            btn.innerHTML = _catDetailAutoLoading
+                ? '<span class="spinner-border spinner-border-sm me-1"></span>正在加载完整列表...'
+                : '<i class="bi bi-chevron-down me-1"></i>加载更多';
+        }
     }
 
     async function loadCategoryDetailPage(page, reset) {

@@ -551,7 +551,11 @@
         let heart = '';
         let progressHtml = '';
         let detailOverride = '';
-        if (sub) {
+        if (item.in_library) {
+            statusLabel = '已在 Emby 媒体库';
+            statusClass = 'st-done';
+            heart = '<span class="wall-heart disabled" title="已在 Emby 媒体库"><i class="bi bi-check-lg"></i></span>';
+        } else if (sub) {
             const st = subCardState(sub);
             statusLabel = st.label || '已订阅';
             statusClass = st.cls;

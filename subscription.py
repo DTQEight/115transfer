@@ -86,6 +86,9 @@ _CATALOG_TMDB_TTL = 90 * 86400
 _CATALOG_TMDB_NEG_TTL = 86400
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_TMDB_LOCK = threading.Lock()
+_CATALOG_REAL_LIB_CACHE: Dict[str, Any] = {'ts': 0.0, 'ids': set()}
+_CATALOG_REAL_LIB_TTL = 600
+_CATALOG_REAL_LIB_LOCK = threading.Lock()
 _SOURCE_ORDER = ['mp', 'bt0', 'local', 'remote']
 _BAD_TITLE_KEYWORDS = (
     '预告', '花絮', '幕后', '解说', '枪版', '抢先', '偷拍',
@@ -1742,6 +1745,36 @@ def _catalog_poster_proxy_url(url: str) -> str:
     return '/poster?f=' + quote(u.lstrip('/'), safe='/')
 
 
+def _get_catalog_real_library_ids(force: bool = False) -> set:
+    """获取 Emby 真实媒体库的 TMDB ID 集合（海报墙分类标注入库状态，短时缓存）"""
+    now_ts = time.time()
+    if not force:
+        with _CATALOG_REAL_LIB_LOCK:
+            if now_ts - float(_CATALOG_REAL_LIB_CACHE['ts'] or 0) < _CATALOG_REAL_LIB_TTL:
+                return set(_CATALOG_REAL_LIB_CACHE['ids'])
+    try:
+        cfg = emby.get_config()
+        if not emby.is_configured(cfg):
+            return set()
+        base_url = str(cfg.get('base_url') or '').strip()
+        api_key = emby.get_api_key(cfg)
+        discover_lib_id, err = emby.resolve_discover_library_id(cfg)
+        if err or not discover_lib_id:
+            return set()
+        ids, err = _get_real_tmdb_ids(cfg, base_url, api_key, discover_lib_id)
+        if err:
+            logger.warning(f'[海报墙分类] 获取 Emby 真实媒体库失败: {err}')
+            return set()
+        ids = ids or set()
+        with _CATALOG_REAL_LIB_LOCK:
+            _CATALOG_REAL_LIB_CACHE['ts'] = now_ts
+            _CATALOG_REAL_LIB_CACHE['ids'] = set(ids)
+        return ids
+    except Exception as e:
+        logger.warning(f'[海报墙分类] 读取 Emby 真实媒体库异常: {e}')
+        return set()
+
+
 def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dict[str, Any]:
     media_type = 'tv' if str(raw.get('type') or raw.get('media_type') or '').lower() in ('tv', 'series') else 'movie'
     tmdb_id = raw.get('tmdb_id')
@@ -1777,13 +1810,17 @@ def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dic
         'poster_url': _catalog_poster_proxy_url(str(raw.get('poster_path') or '')),
         'detail_link': str(raw.get('detail_link') or ''),
         'resolved': bool(tmdb_id),
+        'in_library': False,
     }
 
 
-def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional[Dict[str, Any]] = None,
+                             real_ids: Optional[set] = None) -> List[Dict[str, Any]]:
     if tmdb_map is None:
         with _CATALOG_TMDB_LOCK:
             tmdb_map = _catalog_tmdb_map_read()
+    if real_ids is None:
+        real_ids = _get_catalog_real_library_ids()
     out: List[Dict[str, Any]] = []
     seen = set()
     for raw in raw_items or []:
@@ -1793,6 +1830,8 @@ def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional
             continue
         if not item.get('title'):
             continue
+        if item.get('tmdb_id'):
+            item['in_library'] = int(item['tmdb_id']) in real_ids
         dedupe_key = (item.get('media_type'), item.get('tmdb_id') or item.get('douban_id') or item.get('title'))
         if dedupe_key in seen:
             continue
@@ -1818,10 +1857,11 @@ def get_catalog_overview() -> Dict[str, Any]:
                 raw_map[key] = []
     with _CATALOG_TMDB_LOCK:
         tmdb_map = _catalog_tmdb_map_read()
+    real_ids = _get_catalog_real_library_ids()
     categories: List[Dict[str, Any]] = []
     for c in CATALOG_CATEGORIES:
         raw_items = raw_map.get(c['key']) or []
-        items = _catalog_normalize_items(raw_items, tmdb_map)
+        items = _catalog_normalize_items(raw_items, tmdb_map, real_ids)
         categories.append({
             'key': c['key'],
             'title': c['title'],
@@ -1839,7 +1879,7 @@ def get_catalog_category_page(category_key: str, page: int = 1) -> Dict[str, Any
                 'items': [], 'has_more': False, 'page': page}
     page = max(1, int(page or 1))
     raw_items = _catalog_fetch_raw(cat['source'], page=page)
-    items = _catalog_normalize_items(raw_items)
+    items = _catalog_normalize_items(raw_items, real_ids=_get_catalog_real_library_ids())
     return {
         'success': True,
         'category': {'key': cat['key'], 'title': cat['title'], 'source': cat['source']},

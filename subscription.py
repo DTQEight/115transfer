@@ -338,8 +338,84 @@ def _fetch_detail(tmdb_id: int, cache: Dict[str, Any]) -> Dict[str, Any]:
     return data
 
 
+def _collect_mp_catalog_raw_items(cfg: Dict[str, Any], max_items: int) -> Optional[List[Dict[str, Any]]]:
+    """从 MoviePilot 探索分类海报墙收集电影候选，与订阅页海报墙保持一致。
+
+    豆瓣条目会按片名+年份映射 TMDB ID；电视剧分类不进入 Emby 电影占位库。
+    """
+    import moviepilot
+    if not moviepilot.is_configured(moviepilot.get_config()):
+        return None
+    overview = get_catalog_overview()
+    movie_items: List[Dict[str, Any]] = []
+    seen_keys = set()
+    for cat in (overview.get('categories') or []):
+        for it in (cat.get('items') or []):
+            if it.get('media_type') != 'movie':
+                continue
+            tid = it.get('tmdb_id')
+            key = ('tmdb', int(tid)) if tid else (
+                'douban', str(it.get('douban_id') or it.get('title') or ''), str(it.get('year') or '')
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            movie_items.append(it)
+    if not movie_items:
+        return None
+    unresolved = [it for it in movie_items if not it.get('tmdb_id')]
+    if unresolved:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            fut_map = {
+                pool.submit(
+                    resolve_catalog_item_tmdb,
+                    str(it.get('douban_id') or ''), str(it.get('title') or ''),
+                    str(it.get('year') or ''), 'movie',
+                    str(it.get('original_title') or ''), True,
+                ): it
+                for it in unresolved
+            }
+            for fut in concurrent.futures.as_completed(fut_map):
+                it = fut_map[fut]
+                try:
+                    tid = fut.result()
+                except Exception as e:
+                    logger.warning(f'[订阅发现库] 映射豆瓣条目「{it.get("title")}」失败: {e}')
+                    tid = None
+                if tid:
+                    it['tmdb_id'] = int(tid)
+    raw_items: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for it in movie_items:
+        tid = it.get('tmdb_id')
+        if not tid:
+            continue
+        tid = int(tid)
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        raw_items.append({
+            'tmdb_id': tid,
+            'title': str(it.get('title') or '').strip(),
+            'original_title': str(it.get('original_title') or '').strip(),
+            'release_date': '',
+            'year': str(it.get('year') or '').strip(),
+            'overview': '',
+            'poster_path': '',
+            'backdrop_path': '',
+            'vote_average': it.get('vote_average') or 0,
+            'genres': [],
+            'runtime': 0,
+            'imdb_id': '',
+            'tagline': '',
+        })
+        if len(raw_items) >= max_items:
+            break
+    return raw_items or None
+
+
 def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """拉取 TMDB 候选列表并补全详情（带 7 天磁盘缓存）"""
+    """拉取候选列表并补全详情（优先 MoviePilot 探索分类，失败回退 TMDB 列表）"""
     lists = cfg.get('lists') or list(_LIST_SPECS.keys())
     lists = [x for x in lists if x in _LIST_SPECS]
     if not lists:
@@ -351,43 +427,49 @@ def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     max_items = max(10, min(500, max_items))
 
     raw_items: List[Dict[str, Any]] = []
-    seen = set()
-    for list_key in lists:
-        path, pages = _LIST_SPECS[list_key]
-        for page in range(1, pages + 1):
-            try:
-                data = _tmdb_get(path, {'page': page})
-            except Exception as e:
-                logger.warning(f'[订阅发现库] 拉取 TMDB 列表 {list_key} 第{page}页失败: {e}')
-                break
-            for r in (data.get('results') or []):
-                tid = r.get('id')
-                if not tid or tid in seen:
-                    continue
-                if not r.get('poster_path'):
-                    continue
-                seen.add(tid)
-                raw_items.append({
-                    'tmdb_id': int(tid),
-                    'title': (r.get('title') or r.get('name') or '').strip(),
-                    'original_title': (r.get('original_title') or r.get('original_name') or '').strip(),
-                    'release_date': r.get('release_date') or '',
-                    'year': str(r.get('release_date') or '')[:4],
-                    'overview': r.get('overview') or '',
-                    'poster_path': r.get('poster_path') or '',
-                    'backdrop_path': r.get('backdrop_path') or '',
-                    'vote_average': r.get('vote_average') or 0,
-                    'genres': [],
-                    'runtime': 0,
-                    'imdb_id': '',
-                    'tagline': '',
-                })
+    try:
+        raw_items = _collect_mp_catalog_raw_items(cfg, max_items) or []
+    except Exception as e:
+        logger.warning(f'[订阅发现库] 从 MoviePilot 探索分类获取候选失败，回退 TMDB 列表: {e}')
+        raw_items = []
+    if not raw_items:
+        seen = set()
+        for list_key in lists:
+            path, pages = _LIST_SPECS[list_key]
+            for page in range(1, pages + 1):
+                try:
+                    data = _tmdb_get(path, {'page': page})
+                except Exception as e:
+                    logger.warning(f'[订阅发现库] 拉取 TMDB 列表 {list_key} 第{page}页失败: {e}')
+                    break
+                for r in (data.get('results') or []):
+                    tid = r.get('id')
+                    if not tid or tid in seen:
+                        continue
+                    if not r.get('poster_path'):
+                        continue
+                    seen.add(tid)
+                    raw_items.append({
+                        'tmdb_id': int(tid),
+                        'title': (r.get('title') or r.get('name') or '').strip(),
+                        'original_title': (r.get('original_title') or r.get('original_name') or '').strip(),
+                        'release_date': r.get('release_date') or '',
+                        'year': str(r.get('release_date') or '')[:4],
+                        'overview': r.get('overview') or '',
+                        'poster_path': r.get('poster_path') or '',
+                        'backdrop_path': r.get('backdrop_path') or '',
+                        'vote_average': r.get('vote_average') or 0,
+                        'genres': [],
+                        'runtime': 0,
+                        'imdb_id': '',
+                        'tagline': '',
+                    })
+                    if len(raw_items) >= max_items * 2:
+                        break
                 if len(raw_items) >= max_items * 2:
                     break
             if len(raw_items) >= max_items * 2:
                 break
-        if len(raw_items) >= max_items * 2:
-            break
     if not raw_items:
         raise RuntimeError('TMDB 未返回任何候选影片')
 
@@ -617,14 +699,38 @@ def _sync_discovery_impl() -> Dict[str, Any]:
         if err:
             raise RuntimeError(f'读取 Emby 真实媒体库失败: {err}')
     real_tmdb = set()
+    real_title_years: Dict[str, set] = {}
     for it in real_items:
         tid = str(it.get('tmdb_id') or '').strip()
         if tid.isdigit():
             real_tmdb.add(int(tid))
+        nt = _norm_text(str(it.get('title') or ''))
+        if nt:
+            try:
+                y = int(it.get('year') or 0)
+            except (TypeError, ValueError):
+                y = 0
+            real_title_years.setdefault(nt, set()).add(y)
+
+    def _is_real_owned(tid: Any, title: Any, year: Any) -> bool:
+        try:
+            if tid and int(tid) in real_tmdb:
+                return True
+        except (TypeError, ValueError):
+            pass
+        nt = _norm_text(str(title or ''))
+        years = real_title_years.get(nt)
+        if not years:
+            return False
+        yr = str(year or '').strip()
+        if yr.isdigit():
+            return any(yy == 0 or abs(yy - int(yr)) <= 1 for yy in years)
+        return True
 
     candidates = _fetch_candidates(cfg)
     candidate_ids = {it['tmdb_id'] for it in candidates}
-    filtered = [it for it in candidates if it['tmdb_id'] not in real_tmdb]
+    filtered = [it for it in candidates
+                if not _is_real_owned(it.get('tmdb_id'), it.get('title'), it.get('year'))]
 
     now = _now_str()
     changed = False
@@ -684,7 +790,7 @@ def _sync_discovery_impl() -> Dict[str, Any]:
         for tid, old in existing.items():
             if tid in keep_ids:
                 continue
-            in_real = tid in real_tmdb
+            in_real = _is_real_owned(tid, old.get('title'), old.get('year'))
             sub_status = active_subs.get(tid)
             keep_for_sub = (not in_real) and sub_status in ('pending', 'waiting_release', 'transferred')
             if keep_for_sub:

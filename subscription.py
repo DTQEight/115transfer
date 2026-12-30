@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, time as dtime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
@@ -64,6 +65,27 @@ _LIST_SPECS = {
     'now_playing': ('/movie/now_playing', 1),
     'top_rated': ('/movie/top_rated', 1),
 }
+
+# MoviePilot 探索分类（海报墙横向分类行 + 点击更多进入分类详情）
+CATALOG_CATEGORIES: List[Dict[str, str]] = [
+    {'key': 'mp_trending', 'title': '流行趋势', 'source': 'tmdb_trending'},
+    {'key': 'mp_douban_top250', 'title': '豆瓣电影TOP250', 'source': 'douban_movie_top250'},
+    {'key': 'mp_douban_showing', 'title': '正在热映', 'source': 'douban_movie_showing'},
+    {'key': 'mp_tmdb_movies', 'title': 'TMDB热门电影', 'source': 'tmdb_movies'},
+    {'key': 'mp_tmdb_tvs', 'title': 'TMDB热门电视剧', 'source': 'tmdb_tvs'},
+    {'key': 'mp_douban_movie_hot', 'title': '豆瓣热门电影', 'source': 'douban_movie_hot'},
+    {'key': 'mp_douban_tv_hot', 'title': '豆瓣热门电视剧', 'source': 'douban_tv_hot'},
+    {'key': 'mp_douban_movies', 'title': '豆瓣最新电影', 'source': 'douban_movies'},
+    {'key': 'mp_douban_tvs', 'title': '豆瓣最新电视剧', 'source': 'douban_tvs'},
+]
+_CATALOG_BY_KEY = {c['key']: c for c in CATALOG_CATEGORIES}
+CATALOG_CACHE_FILE = os.path.join(DATA_DIR, 'mp_catalog_cache.json')
+CATALOG_TMDB_MAP_FILE = os.path.join(DATA_DIR, 'catalog_tmdb_map.json')
+_CATALOG_CACHE_TTL = 1800
+_CATALOG_TMDB_TTL = 90 * 86400
+_CATALOG_TMDB_NEG_TTL = 86400
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_TMDB_LOCK = threading.Lock()
 _SOURCE_ORDER = ['mp', 'bt0', 'local', 'remote']
 _BAD_TITLE_KEYWORDS = (
     '预告', '花絮', '幕后', '解说', '枪版', '抢先', '偷拍',
@@ -1622,6 +1644,401 @@ def add_manual_movie(tmdb_id: int, subscribe: bool = False) -> Dict[str, Any]:
         'created_subscription': created_sub,
         'emby_refresh': refresh_msg,
     }
+
+
+# ==================== MoviePilot 探索分类海报墙 ====================
+
+def _catalog_cache_read() -> Dict[str, Any]:
+    try:
+        with open(CATALOG_CACHE_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _catalog_cache_write(data: Dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(CATALOG_CACHE_FILE), exist_ok=True)
+        tmp = CATALOG_CACHE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, CATALOG_CACHE_FILE)
+    except Exception as e:
+        logger.warning(f'[海报墙分类] 写入缓存失败: {e}')
+
+
+def _catalog_fetch_raw(source: str, page: int = 1) -> List[Dict[str, Any]]:
+    """带磁盘缓存地从 MoviePilot 获取某一分类某页原始推荐数据"""
+    key = f'{source}:{int(page)}'
+    now_ts = time.time()
+    with _CATALOG_CACHE_LOCK:
+        cache = _catalog_cache_read()
+        entry = cache.get(key) if isinstance(cache.get(key), dict) else None
+    if entry and now_ts - float(entry.get('ts') or 0) < _CATALOG_CACHE_TTL:
+        return list(entry.get('items') or [])
+    import moviepilot
+    raw_items = moviepilot.fetch_recommendations(source, page=int(page), media_type='all')
+    if raw_items:
+        with _CATALOG_CACHE_LOCK:
+            cache = _catalog_cache_read()
+            cache[key] = {'ts': now_ts, 'items': raw_items}
+            _catalog_cache_write(cache)
+        return raw_items
+    # 请求失败或空结果时优先回退到旧缓存，避免海报墙瞬间变空
+    if entry and entry.get('items'):
+        return list(entry.get('items') or [])
+    return []
+
+
+def _catalog_tmdb_map_read() -> Dict[str, Any]:
+    try:
+        with open(CATALOG_TMDB_MAP_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _catalog_tmdb_map_write(data: Dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(CATALOG_TMDB_MAP_FILE), exist_ok=True)
+        tmp = CATALOG_TMDB_MAP_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CATALOG_TMDB_MAP_FILE)
+    except Exception as e:
+        logger.warning(f'[海报墙分类] 写入 TMDB 映射缓存失败: {e}')
+
+
+def _catalog_tmdb_map_key(douban_id: str, title: str, year: str, media_type: str) -> str:
+    if douban_id:
+        return f'douban:{douban_id}'
+    return f'fallback:{media_type}:{_norm_text(title)}:{year}'
+
+
+def _catalog_tmdb_cache_lookup(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    douban_id = str(raw.get('douban_id') or '').strip()
+    if douban_id:
+        entry = tmdb_map.get(f'douban:{douban_id}')
+        if isinstance(entry, dict) and entry.get('tmdb_id'):
+            return entry
+        return None
+    media_type = 'tv' if str(raw.get('type') or '').lower() in ('tv', 'series') else 'movie'
+    title = str(raw.get('title') or '').strip()
+    year = str(raw.get('year') or '').strip()
+    entry = tmdb_map.get(f'fallback:{media_type}:{_norm_text(title)}:{year}')
+    if isinstance(entry, dict) and entry.get('tmdb_id'):
+        return entry
+    return None
+
+
+def _catalog_poster_proxy_url(url: str) -> str:
+    u = str(url or '').strip()
+    if not u:
+        return ''
+    if u.startswith('http://') or u.startswith('https://'):
+        return '/subscriptions/catalog/poster?url=' + quote(u, safe='')
+    return '/poster?f=' + quote(u.lstrip('/'), safe='/')
+
+
+def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dict[str, Any]:
+    media_type = 'tv' if str(raw.get('type') or raw.get('media_type') or '').lower() in ('tv', 'series') else 'movie'
+    tmdb_id = raw.get('tmdb_id')
+    try:
+        tmdb_id = int(tmdb_id) if tmdb_id else 0
+    except (TypeError, ValueError):
+        tmdb_id = 0
+    if not tmdb_id:
+        entry = _catalog_tmdb_cache_lookup(raw, tmdb_map)
+        if entry:
+            try:
+                tmdb_id = int(entry.get('tmdb_id') or 0)
+            except (TypeError, ValueError):
+                tmdb_id = 0
+    douban_id = str(raw.get('douban_id') or '').strip()
+    title = str(raw.get('title') or '').strip()
+    en_title = str(raw.get('en_title') or '').strip()
+    year = str(raw.get('year') or '').strip()
+    try:
+        vote = round(float(raw.get('vote_average') or 0), 1)
+    except (TypeError, ValueError):
+        vote = 0.0
+    key = f'tmdb:{tmdb_id}' if tmdb_id else (f'douban:{douban_id}' if douban_id else f'title:{media_type}:{title}:{year}')
+    return {
+        'key': key,
+        'tmdb_id': tmdb_id or None,
+        'douban_id': douban_id,
+        'media_type': media_type,
+        'title': title,
+        'original_title': en_title,
+        'year': year,
+        'vote_average': vote,
+        'poster_url': _catalog_poster_proxy_url(str(raw.get('poster_path') or '')),
+        'detail_link': str(raw.get('detail_link') or ''),
+        'resolved': bool(tmdb_id),
+    }
+
+
+def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    if tmdb_map is None:
+        with _CATALOG_TMDB_LOCK:
+            tmdb_map = _catalog_tmdb_map_read()
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for raw in raw_items or []:
+        try:
+            item = _catalog_item_from_raw(raw, tmdb_map)
+        except Exception:
+            continue
+        if not item.get('title'):
+            continue
+        dedupe_key = (item.get('media_type'), item.get('tmdb_id') or item.get('douban_id') or item.get('title'))
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        out.append(item)
+    return out
+
+
+def get_catalog_overview() -> Dict[str, Any]:
+    """获取海报墙各分类第一页（9 个 MoviePilot 探索分类）"""
+    raw_map: Dict[str, List[Dict[str, Any]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        future_map = {
+            pool.submit(_catalog_fetch_raw, c['source'], 1): c['key']
+            for c in CATALOG_CATEGORIES
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            key = future_map[fut]
+            try:
+                raw_map[key] = fut.result()
+            except Exception as e:
+                logger.warning(f'[海报墙分类] 获取分类 {key} 失败: {e}')
+                raw_map[key] = []
+    with _CATALOG_TMDB_LOCK:
+        tmdb_map = _catalog_tmdb_map_read()
+    categories: List[Dict[str, Any]] = []
+    for c in CATALOG_CATEGORIES:
+        raw_items = raw_map.get(c['key']) or []
+        items = _catalog_normalize_items(raw_items, tmdb_map)
+        categories.append({
+            'key': c['key'],
+            'title': c['title'],
+            'source': c['source'],
+            'items': items,
+            'has_more': len(raw_items) >= 10,
+        })
+    return {'success': True, 'categories': categories}
+
+
+def get_catalog_category_page(category_key: str, page: int = 1) -> Dict[str, Any]:
+    cat = _CATALOG_BY_KEY.get(str(category_key or ''))
+    if not cat:
+        return {'success': False, 'message': '未知的海报墙分类',
+                'items': [], 'has_more': False, 'page': page}
+    page = max(1, int(page or 1))
+    raw_items = _catalog_fetch_raw(cat['source'], page=page)
+    items = _catalog_normalize_items(raw_items)
+    return {
+        'success': True,
+        'category': {'key': cat['key'], 'title': cat['title'], 'source': cat['source']},
+        'page': page,
+        'items': items,
+        'has_more': len(raw_items) >= 10,
+    }
+
+
+def _catalog_search_tmdb(title: str, year: str, media_type: str, en_title: str = '') -> Optional[Dict[str, Any]]:
+    """用 TMDB 搜索将豆瓣条目匹配到 TMDB ID（保守：要求片名匹配且年份相近）"""
+    target_year = int(year) if str(year).isdigit() else 0
+    t_norm = _norm_text(title)
+    en_norm = _norm_text(en_title) if en_title else ''
+    queries: List[str] = []
+    for q in (title, en_title):
+        q = str(q or '').strip()
+        if q and q not in queries:
+            queries.append(q)
+    path = '/search/tv' if media_type == 'tv' else '/search/movie'
+    date_field = 'first_air_date' if media_type == 'tv' else 'release_date'
+    name_field = 'name' if media_type == 'tv' else 'title'
+    orig_field = 'original_name' if media_type == 'tv' else 'original_title'
+    year_param = 'first_air_date_year' if media_type == 'tv' else 'primary_release_year'
+    best: Optional[Dict[str, Any]] = None
+    best_score: Optional[Tuple[int, int, int]] = None
+    tried = set()
+    for q in queries:
+        years_to_try = []
+        if target_year:
+            years_to_try.append(str(target_year))
+        years_to_try.append('')
+        for y in years_to_try:
+            params: Dict[str, Any] = {'query': q, 'page': 1, 'include_adult': 'false'}
+            if y:
+                params[year_param] = int(y)
+            sig = (q, y)
+            if sig in tried:
+                continue
+            tried.add(sig)
+            try:
+                data = _tmdb_get(path, params)
+            except Exception:
+                continue
+            for r in (data.get('results') or [])[:10]:
+                cid = r.get('id')
+                if not cid:
+                    continue
+                c_title = str(r.get(name_field) or '')
+                c_orig = str(r.get(orig_field) or '')
+                c_norm = _norm_text(c_title)
+                o_norm = _norm_text(c_orig)
+                title_score = 0
+                if t_norm and (c_norm == t_norm or o_norm == t_norm):
+                    title_score = 3
+                elif t_norm and ((c_norm and (t_norm in c_norm or c_norm in t_norm)) or
+                                 (o_norm and (t_norm in o_norm or o_norm in t_norm))):
+                    title_score = 2
+                if en_norm and (c_norm == en_norm or o_norm == en_norm):
+                    title_score = max(title_score, 3)
+                if title_score == 0:
+                    continue
+                release_date = str(r.get(date_field) or '')
+                c_year = int(release_date[:4]) if release_date[:4].isdigit() else 0
+                diff = abs(c_year - target_year) if (target_year and c_year) else 99
+                if target_year and c_year and diff > 1:
+                    continue
+                score = (0 if diff == 0 else (1 if diff == 1 else 2), -title_score, diff)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best = {
+                        'tmdb_id': int(cid),
+                        'media_type': media_type,
+                        'title': c_title,
+                        'original_title': c_orig,
+                        'release_date': release_date,
+                        'poster_path': str(r.get('poster_path') or ''),
+                    }
+            if best is not None and best_score and best_score[0] == 0 and best_score[1] == -3:
+                return best
+    return best
+
+
+def resolve_catalog_item_tmdb(douban_id: str, title: str, year: str,
+                              media_type: str = 'movie', en_title: str = '',
+                              enable_network: bool = False) -> Optional[int]:
+    """获取或解析分类条目的 TMDB ID（豆瓣条目按需映射）"""
+    key = _catalog_tmdb_map_key(douban_id, title, year, media_type)
+    now_ts = time.time()
+    with _CATALOG_TMDB_LOCK:
+        tmdb_map = _catalog_tmdb_map_read()
+    entry = tmdb_map.get(key) if isinstance(tmdb_map.get(key), dict) else None
+    if entry:
+        ts = float(entry.get('ts') or 0)
+        if entry.get('tmdb_id') and now_ts - ts < _CATALOG_TMDB_TTL:
+            try:
+                return int(entry['tmdb_id'])
+            except (TypeError, ValueError):
+                pass
+        if entry.get('tmdb_id') is None and now_ts - ts < _CATALOG_TMDB_NEG_TTL:
+            return None
+    if not enable_network:
+        return None
+    if not title:
+        return None
+    found = _catalog_search_tmdb(title, year, media_type, en_title=en_title)
+    new_entry: Dict[str, Any] = {'ts': now_ts, 'media_type': media_type}
+    if found:
+        new_entry.update(found)
+    else:
+        new_entry['tmdb_id'] = None
+    with _CATALOG_TMDB_LOCK:
+        tmdb_map = _catalog_tmdb_map_read()
+        tmdb_map[key] = new_entry
+        _catalog_tmdb_map_write(tmdb_map)
+    if found:
+        logger.info(f'[海报墙分类] 豆瓣映射 TMDB 成功: {title}({year}) -> tmdb_id={found["tmdb_id"]}')
+        return int(found['tmdb_id'])
+    logger.warning(f'[海报墙分类] 豆瓣映射 TMDB 失败: {title}({year}, {media_type})')
+    return None
+
+
+def _subscribe_catalog_tv(tmdb_id: int) -> Dict[str, Any]:
+    """从海报墙订阅电视剧：创建订阅并由后台本地库匹配（不生成 Emby 占位条目）"""
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {'success': False, 'message': '无效的 TMDB ID'}
+    if tid <= 0:
+        return {'success': False, 'message': '无效的 TMDB ID'}
+    try:
+        detail = _tmdb_get(f'/tv/{tid}', {'append_to_response': 'external_ids'})
+    except Exception as e:
+        return {'success': False, 'message': f'获取 TMDB 电视剧详情失败: {e}'}
+    title = str(detail.get('name') or detail.get('original_name') or '').strip()
+    if not title:
+        return {'success': False, 'message': 'TMDB 未返回电视剧标题'}
+    original_title = str(detail.get('original_name') or '').strip()
+    release_date = str(detail.get('first_air_date') or '')
+    year = release_date[:4]
+    now = _now()
+    now_str = _fmt(now)
+    cfg = emby.get_config()
+    grace_days = int(cfg.get('release_grace_days') or 7)
+    created_sub = False
+    sub_id = 0
+    with _db() as conn:
+        active_sub = conn.execute(
+            "SELECT * FROM subscriptions WHERE tmdb_id=? AND status != 'cancelled' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if active_sub is None:
+            status, next_run = _initial_schedule(release_date, grace_days)
+            cur = conn.execute(
+                'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
+                'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+                (tid, title, original_title, year, release_date, status,
+                 'manual', '', next_run, now_str, now_str),
+            )
+            sub_id = int(cur.lastrowid)
+            _add_event(conn, sub_id, tid, 'created',
+                       f'从海报墙添加电视剧订阅「{title}」({year})')
+            created_sub = True
+            active_sub = {'status': status}
+    if created_sub:
+        _trigger_async('process', force=False)
+        tip = '已创建电视剧订阅，正在后台搜索本地库资源'
+    else:
+        tip = f'该电视剧已存在订阅（状态：{active_sub["status"] if isinstance(active_sub, dict) else active_sub["status"]}）'
+    logger.info(f'[海报墙分类] 订阅电视剧 tmdb_id={tid}「{title}」created={created_sub}')
+    return {'success': True, 'message': tip, 'tmdb_id': tid, 'subscription_id': sub_id,
+            'created_subscription': created_sub}
+
+
+def subscribe_catalog_item(tmdb_id=None, douban_id: str = '', title: str = '',
+                           year: str = '', media_type: str = 'movie',
+                           en_title: str = '') -> Dict[str, Any]:
+    """从备份海报墙分类条目订阅：TMDB 条目直接订阅，豆瓣条目先映射 TMDB"""
+    media_type = 'tv' if str(media_type or '').lower() == 'tv' else 'movie'
+    try:
+        tid = int(tmdb_id) if tmdb_id else 0
+    except (TypeError, ValueError):
+        tid = 0
+    if not tid:
+        tid = resolve_catalog_item_tmdb(
+            str(douban_id or '').strip(), str(title or '').strip(), str(year or '').strip(),
+            media_type=media_type, en_title=str(en_title or '').strip(), enable_network=True,
+        ) or 0
+    if not tid:
+        return {'success': False, 'message': '未能自动匹配到 TMDB 条目，请使用顶部搜索片名后订阅'}
+    if media_type == 'tv':
+        res = _subscribe_catalog_tv(tid)
+    else:
+        res = add_manual_movie(tid, subscribe=True)
+    if isinstance(res, dict):
+        res.setdefault('tmdb_id', tid)
+        res.setdefault('media_type', media_type)
+    return res
 
 
 # ==================== 手动操作与查询 ====================

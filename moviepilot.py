@@ -196,6 +196,54 @@ def search_title(keyword: str, mtype: str = 'movie', page: int = 1,
     return torrents
 
 
+def fetch_recommendations(source: str, page: int = 1, media_type: str = 'all') -> List[Dict[str, Any]]:
+    """调用 MoviePilot 统一推荐接口 /api/v1/recommend/agent，返回原始推荐条目"""
+    cfg = get_config()
+    if not is_configured(cfg):
+        return []
+    base = str(cfg.get('base_url') or '').strip().rstrip('/')
+    token = get_api_token(cfg)
+    params: Dict[str, Any] = {
+        'token': token,
+        'source': str(source or '').strip(),
+        'page': max(1, int(page or 1)),
+        'media_type': media_type or 'all',
+    }
+    s = requests.Session()
+    s.trust_env = False  # MoviePilot 在局域网，直连不走代理
+    try:
+        resp = s.get(
+            f'{base}/api/v1/recommend/agent',
+            params=params,
+            headers={'Accept': 'application/json'},
+            timeout=30,
+        )
+    except requests.Timeout:
+        logger.warning(f'[MoviePilot] 获取推荐 {source} 第{page}页超时')
+        return []
+    except Exception as e:
+        logger.warning(f'[MoviePilot] 获取推荐 {source} 第{page}页失败: {e}')
+        return []
+    finally:
+        s.close()
+    if resp.status_code in (401, 403):
+        logger.warning('[MoviePilot] API Token 无效或已过期')
+        return []
+    if resp.status_code != 200:
+        logger.warning(f'[MoviePilot] 获取推荐 {source} 返回状态码 {resp.status_code}')
+        return []
+    try:
+        payload = resp.json()
+    except Exception:
+        logger.warning('[MoviePilot] 获取推荐返回非 JSON 内容')
+        return []
+    if not payload.get('success'):
+        logger.warning(f'[MoviePilot] 获取推荐 {source} 失败: {payload.get("message") or ""}')
+        return []
+    data = payload.get('data')
+    return [x for x in (data or []) if isinstance(x, dict)]
+
+
 # ==================== .torrent -> 磁力链接 ====================
 
 def _bdecode_at(data: bytes, i: int) -> Tuple[Any, int]:

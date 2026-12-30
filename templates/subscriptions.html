@@ -122,6 +122,45 @@
         text-overflow: ellipsis;
     }
     .wall-filter-btn.active { color: #fff !important; }
+    .catalog-row { margin-bottom: 1.6rem; }
+    .catalog-row-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: .65rem;
+    }
+    .catalog-row-title {
+        font-size: 1.05rem;
+        font-weight: 600;
+        letter-spacing: .01em;
+    }
+    .catalog-row-more {
+        font-size: .8rem;
+        text-decoration: none;
+        white-space: nowrap;
+    }
+    .catalog-scroll {
+        display: flex;
+        gap: 14px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding-bottom: .45rem;
+        scroll-snap-type: x proximity;
+        scroll-behavior: smooth;
+    }
+    .catalog-scroll .wall-card {
+        flex: 0 0 132px;
+        width: 132px;
+        scroll-snap-align: start;
+    }
+    .catalog-scroll::-webkit-scrollbar { height: 6px; }
+    .catalog-scroll::-webkit-scrollbar-thumb { background: rgba(128,128,128,.35); border-radius: 3px; }
+    @media (max-width: 576px) {
+        .catalog-scroll { gap: 10px; }
+        .catalog-scroll .wall-card { flex: 0 0 108px; width: 108px; }
+        .catalog-row-title { font-size: .98rem; }
+    }
+    #catDetailSection .wall-grid { margin-top: .25rem; }
 {% endblock %}
 
 {% block content %}
@@ -167,7 +206,30 @@
 </div>
 {% endif %}
 
-<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" id="wallFilterRow">
+<div id="wallCategories"></div>
+
+<div id="catDetailSection" style="display:none;">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div class="d-flex align-items-center gap-2">
+            <button class="btn btn-outline-secondary btn-sm" type="button" onclick="closeCatalogDetail()">
+                <i class="bi bi-arrow-left me-1"></i>返回海报墙
+            </button>
+            <h5 class="mb-0" id="catDetailTitle"></h5>
+        </div>
+    </div>
+    <div id="catDetailGrid" class="wall-grid"></div>
+    <div id="catDetailEmpty" class="text-center text-muted py-5" style="display:none;">
+        <i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>
+        <div id="catDetailEmptyText">暂无条目</div>
+    </div>
+    <div id="catDetailLoadMore" class="text-center mt-3" style="display:none;">
+        <button class="btn btn-outline-primary btn-sm" type="button" id="btnCatDetailMore" onclick="loadMoreCategory()">
+            <i class="bi bi-chevron-down me-1"></i>加载更多
+        </button>
+    </div>
+</div>
+
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" id="wallFilterRow" style="display:none;">
     <div class="btn-group btn-group-sm" role="group">
         <button type="button" class="btn btn-outline-primary wall-filter-btn active" data-filter="all" onclick="setWallFilter('all')">全部 <span id="cntAll">0</span></button>
         <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="unsub" onclick="setWallFilter('unsub')">未订阅 <span id="cntUnsub">0</span></button>
@@ -183,7 +245,7 @@
     </button>
 </div>
 
-<div id="wallGrid" class="wall-grid"></div>
+<div id="wallGrid" class="wall-grid" style="display:none;"></div>
 <div id="wallEmpty" class="text-center text-muted py-5" style="display:none;">
     <i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>
     <div id="wallEmptyText">暂无未入库影片</div>
@@ -208,6 +270,16 @@
     var _searchHasMore = false;
     var _searching = false;
     var _tmdbResults = [];
+    var _catalogRows = [];
+    var _catalogLoading = true;
+    var _catalogError = '';
+    var _categoryDetailKey = null;
+    var _catDetailItems = [];
+    var _catDetailPage = 1;
+    var _catDetailHasMore = false;
+    var _catDetailLoading = false;
+    var _catalogItemMap = {};
+    var _catalogKeySeq = 0;
 
     const STATUS_LABELS = {
         pending: '搜索中', waiting_release: '待上映', transferred: '已转存',
@@ -343,12 +415,10 @@
         _searchHasMore = false;
         _searching = false;
         _tmdbResults = [];
+        _categoryDetailKey = null;
         const input = document.getElementById('wallSearchInput');
         if (input) input.value = '';
-        document.getElementById('wallFilterRow').style.display = '';
-        document.getElementById('wallSearchBanner').style.display = 'none';
-        document.getElementById('wallLoadMore').style.display = 'none';
-        renderWall();
+        applyWallView();
     }
 
     function wallCardHtml(d, sub) {
@@ -407,6 +477,278 @@
         }
         empty.style.display = 'none';
         grid.innerHTML = list.map(d => wallCardHtml(d, _wallSubMap[d.tmdb_id])).join('');
+    }
+
+    function applyWallView() {
+        const cats = document.getElementById('wallCategories');
+        const catDetail = document.getElementById('catDetailSection');
+        const filterRow = document.getElementById('wallFilterRow');
+        const grid = document.getElementById('wallGrid');
+        const empty = document.getElementById('wallEmpty');
+        const loadMore = document.getElementById('wallLoadMore');
+        const banner = document.getElementById('wallSearchBanner');
+        if (_searchMode) {
+            cats.style.display = 'none';
+            catDetail.style.display = 'none';
+            filterRow.style.display = 'none';
+            banner.style.display = '';
+            grid.style.display = '';
+            empty.style.display = 'none';
+            loadMore.style.display = _searchHasMore ? '' : 'none';
+            renderSearchResults();
+            return;
+        }
+        if (_categoryDetailKey === 'discovery') {
+            cats.style.display = 'none';
+            catDetail.style.display = 'none';
+            banner.style.display = 'none';
+            filterRow.style.display = '';
+            grid.style.display = '';
+            loadMore.style.display = 'none';
+            renderWall();
+            return;
+        }
+        if (_categoryDetailKey) {
+            cats.style.display = 'none';
+            catDetail.style.display = '';
+            filterRow.style.display = 'none';
+            banner.style.display = 'none';
+            grid.style.display = 'none';
+            empty.style.display = 'none';
+            loadMore.style.display = 'none';
+            renderCategoryDetail();
+            return;
+        }
+        cats.style.display = '';
+        catDetail.style.display = 'none';
+        filterRow.style.display = 'none';
+        banner.style.display = 'none';
+        grid.style.display = 'none';
+        empty.style.display = 'none';
+        loadMore.style.display = 'none';
+        renderCategories();
+    }
+
+    function registerCatalogItem(item) {
+        if (!item._catKey) {
+            item._catKey = 'ci' + (_catalogKeySeq++);
+        }
+        _catalogItemMap[item._catKey] = item;
+        return item._catKey;
+    }
+
+    function catalogCardHtml(item) {
+        const tid = item.tmdb_id || 0;
+        const sub = tid ? _wallSubMap[tid] : null;
+        const title = escapeHtml(item.title || '');
+        const year = escapeHtml(item.year || '');
+        const posterUrl = item.poster_url || '';
+        const poster = posterUrl ? '<img src="' + escapeHtml(posterUrl) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';">' : '';
+        let statusLabel = '可订阅';
+        let statusClass = 'st-sub';
+        let heart = '';
+        let progressHtml = '';
+        let detailOverride = '';
+        if (sub) {
+            const st = subCardState(sub);
+            statusLabel = st.label || '已订阅';
+            statusClass = st.cls;
+            heart = st.heart || '';
+            detailOverride = st.detail;
+            progressHtml = st.progressHtml;
+        } else {
+            const key = registerCatalogItem(item);
+            heart = '<button class="wall-heart" type="button" title="订阅" onclick="subscribeCatalogByKey(\'' + key + '\', this)"><i class="bi bi-heart"></i></button>';
+        }
+        const typeLabel = item.media_type === 'tv' ? '电视剧' : '电影';
+        const rating = Number(item.vote_average || 0);
+        let subline = '';
+        if (detailOverride) {
+            subline = escapeHtml(detailOverride);
+        } else if (sub && sub.candidate_title) {
+            subline = '命中：' + escapeHtml(String(sub.candidate_title).slice(0, 24));
+        } else if (sub && sub.last_error) {
+            subline = escapeHtml(String(sub.last_error).slice(0, 26));
+        } else {
+            subline = (rating > 0 ? '★ ' + rating.toFixed(1) + ' · ' : '') + typeLabel;
+        }
+        return '<div class="wall-card">' +
+            '<div class="wall-poster">' +
+                '<div class="wall-fallback">' + title + '</div>' + poster +
+                '<span class="wall-status ' + statusClass + '" title="' + escapeHtml(statusLabel) + '">' + escapeHtml(statusLabel) + '</span>' +
+                heart + progressHtml +
+            '</div>' +
+            '<div class="wall-title" title="' + title + '">' + title + '</div>' +
+            '<div class="wall-subline" title="' + title + '">' + (year ? year + ' · ' : '') + subline + '</div>' +
+            '</div>';
+    }
+
+    function renderCategories() {
+        const container = document.getElementById('wallCategories');
+        if (_catalogLoading && !_catalogRows.length) {
+            container.innerHTML = '<div class="text-center text-muted py-5"><div class="spinner-border spinner-border-sm me-2"></div>正在加载分类海报...</div>';
+            return;
+        }
+        let html = '';
+        if (_catalogError && !_catalogRows.length) {
+            html += '<div class="alert alert-warning small">' + escapeHtml(_catalogError) + '</div>';
+        }
+        _catalogRows.forEach(cat => {
+            const items = (cat.items || []).slice(0, 20);
+            if (!items.length) return;
+            html += '<div class="catalog-row">' +
+                '<div class="catalog-row-header">' +
+                    '<div class="catalog-row-title">' + escapeHtml(cat.title || '') + '</div>' +
+                    '<button class="btn btn-link btn-sm catalog-row-more p-0" type="button" onclick="openCatalogDetail(\'' + cat.key + '\')">更多 <i class="bi bi-chevron-right"></i></button>' +
+                '</div>' +
+                '<div class="catalog-scroll">' + items.map(catalogCardHtml).join('') + '</div>' +
+                '</div>';
+        });
+        if (_wallItems.length) {
+            const discItems = _wallItems.slice(0, 20).map(d => ({
+                key: 'disc:' + d.tmdb_id,
+                tmdb_id: d.tmdb_id,
+                douban_id: '',
+                media_type: 'movie',
+                title: d.title || '',
+                original_title: d.original_title || '',
+                year: d.year || '',
+                vote_average: d.vote_average || 0,
+                poster_url: d.poster_url || '',
+                detail_link: '',
+                resolved: true,
+            }));
+            html += '<div class="catalog-row">' +
+                '<div class="catalog-row-header">' +
+                    '<div class="catalog-row-title">待订阅发现</div>' +
+                    '<button class="btn btn-link btn-sm catalog-row-more p-0" type="button" onclick="openCatalogDetail(\'discovery\')">更多 <i class="bi bi-chevron-right"></i></button>' +
+                '</div>' +
+                '<div class="catalog-scroll">' + discItems.map(catalogCardHtml).join('') + '</div>' +
+                '</div>';
+        }
+        if (!html) {
+            html = '<div class="text-center text-muted py-5"><i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>暂无海报墙分类数据</div>';
+        }
+        container.innerHTML = html;
+    }
+
+    function openCatalogDetail(key) {
+        _searchMode = false;
+        _categoryDetailKey = key;
+        if (key === 'discovery') {
+            applyWallView();
+            return;
+        }
+        const cat = _catalogRows.find(c => c.key === key);
+        document.getElementById('catDetailTitle').textContent = cat ? (cat.title || '') : '分类详情';
+        _catDetailItems = cat ? (cat.items || []).slice() : [];
+        _catDetailPage = 1;
+        _catDetailHasMore = cat ? !!cat.has_more : false;
+        _catDetailLoading = false;
+        applyWallView();
+        if (!cat) {
+            loadCategoryDetailPage(1, true);
+            return;
+        }
+        if (!_catDetailItems.length) {
+            loadCategoryDetailPage(1, true);
+        }
+    }
+
+    function closeCatalogDetail() {
+        _categoryDetailKey = null;
+        _catDetailItems = [];
+        _catDetailPage = 1;
+        _catDetailHasMore = false;
+        applyWallView();
+    }
+
+    function renderCategoryDetail() {
+        const grid = document.getElementById('catDetailGrid');
+        const empty = document.getElementById('catDetailEmpty');
+        const more = document.getElementById('catDetailLoadMore');
+        if (!_catDetailItems.length) {
+            grid.innerHTML = '';
+            empty.style.display = '';
+            document.getElementById('catDetailEmptyText').textContent = _catDetailLoading ? '正在加载...' : '暂无条目';
+            more.style.display = 'none';
+            return;
+        }
+        empty.style.display = 'none';
+        grid.innerHTML = _catDetailItems.map(catalogCardHtml).join('');
+        more.style.display = _catDetailHasMore ? '' : 'none';
+    }
+
+    async function loadCategoryDetailPage(page, reset) {
+        if (_catDetailLoading) return;
+        _catDetailLoading = true;
+        if (reset) {
+            _catDetailItems = [];
+            _catDetailPage = 1;
+            renderCategoryDetail();
+        }
+        try {
+            const resp = await apiFetch('/subscriptions/catalog/list?category=' + encodeURIComponent(_categoryDetailKey) + '&page=' + page);
+            const r = await resp.json();
+            if (!r.success) {
+                showToast(r.message || '获取分类失败', 'danger');
+                _catDetailHasMore = false;
+                return;
+            }
+            _catDetailPage = page;
+            _catDetailHasMore = !!r.has_more;
+            if (reset) {
+                _catDetailItems = r.items || [];
+            } else {
+                const seen = new Set(_catDetailItems.map(x => x.key));
+                (r.items || []).forEach(x => { if (!seen.has(x.key)) { seen.add(x.key); _catDetailItems.push(x); } });
+            }
+        } catch (e) {
+            showToast('获取分类失败: ' + e.message, 'danger');
+            _catDetailHasMore = false;
+        } finally {
+            _catDetailLoading = false;
+            renderCategoryDetail();
+        }
+    }
+
+    async function loadMoreCategory() {
+        if (_catDetailLoading) return;
+        if (_categoryDetailKey === 'discovery') return;
+        const btn = document.getElementById('btnCatDetailMore');
+        if (btn) btn.disabled = true;
+        await loadCategoryDetailPage(_catDetailPage + 1, false);
+        if (btn) btn.disabled = false;
+    }
+
+    async function subscribeCatalogByKey(key, btn) {
+        const item = _catalogItemMap[key];
+        if (!item) return;
+        await subscribeCatalogItem(item, btn);
+    }
+
+    async function subscribeCatalogItem(item, btn) {
+        if (btn) btn.disabled = true;
+        const params = new URLSearchParams();
+        if (item.tmdb_id) params.set('tmdb_id', item.tmdb_id);
+        if (item.douban_id) params.set('douban_id', item.douban_id);
+        params.set('title', item.title || '');
+        params.set('year', item.year || '');
+        params.set('media_type', item.media_type || 'movie');
+        params.set('en_title', item.original_title || '');
+        try {
+            const resp = await apiFetch('/subscriptions/catalog/subscribe', { method: 'POST', body: params.toString() });
+            const r = await resp.json();
+            showToast(r.message || (r.success ? '已订阅' : '订阅失败'), r.success ? 'success' : 'danger');
+            if (r.success) {
+                await loadWall();
+            } else if (btn) {
+                btn.disabled = false;
+            }
+        } catch (e) {
+            showToast('订阅失败: ' + e.message, 'danger');
+            if (btn) btn.disabled = false;
+        }
     }
 
     function searchCardHtml(m) {
@@ -482,16 +824,15 @@
         if (!reset && _searching) return;
         _searchQuery = q;
         _searchMode = true;
+        _categoryDetailKey = null;
         _searching = true;
         if (reset) {
             _tmdbResults = [];
             _searchPage = 1;
             _searchHasMore = false;
         }
-        document.getElementById('wallFilterRow').style.display = 'none';
-        document.getElementById('wallSearchBanner').style.display = '';
         document.getElementById('wallSearchBannerText').textContent = '正在搜索 TMDB「' + _searchQuery + '」...';
-        renderSearchResults();
+        applyWallView();
         try {
             const resp = await apiFetch('/subscriptions/tmdb/search?query=' + encodeURIComponent(_searchQuery) + '&page=' + _searchPage);
             const r = await resp.json();
@@ -530,6 +871,9 @@
 
     async function loadWall() {
         try {
+            const catPromise = apiFetch('/subscriptions/catalog')
+                .then(resp => resp.json())
+                .catch(e => ({ success: false, categories: [], message: e.message || '获取分类失败' }));
             const resp = await apiFetch('/subscriptions/overview');
             const r = await resp.json();
             if (!r.success) return;
@@ -560,18 +904,28 @@
             document.getElementById('cntAll').textContent = total;
             document.getElementById('cntUnsub').textContent = total - subCount;
             document.getElementById('cntSub').textContent = subCount;
+            const allSubs = Object.values(subMap);
+            const statCount = (status) => allSubs.filter(s => s.status === status).length;
             const st = r.stats || {};
             const sc = st.subscriptions || {};
-            const dlCount = _wallItems.filter(d => {
-                const s = subMap[d.tmdb_id];
-                return s && s.status === 'transferred';
-            }).length;
             document.getElementById('wallStatsText').textContent =
-                '待订阅 ' + (total - subCount) + ' 部 · 已订阅 ' + subCount +
-                ' 部' + (dlCount ? ' · 下载中 ' + dlCount + ' 部' : '') +
-                ' · 已完成入库 ' + (sc.completed || 0) + ' 部';
-            if (_searchMode) renderSearchResults(); else renderWall();
+                '已订阅 ' + allSubs.length + ' 部 · 搜索中 ' + statCount('pending') +
+                ' 部 · 待上映 ' + statCount('waiting_release') +
+                ' 部 · 下载/转存中 ' + statCount('transferred') +
+                ' 部 · 已完成入库 ' + (sc.completed !== undefined ? sc.completed : statCount('completed')) + ' 部';
+
+            // 同时刷新 MP 分类海报墙（后端有 30 分钟缓存）
+            const catR = await catPromise;
+            if (catR && catR.success) {
+                _catalogRows = catR.categories || [];
+                _catalogError = '';
+            } else {
+                _catalogError = (catR && catR.message) || '获取 MP 分类失败';
+            }
+            _catalogLoading = false;
+            applyWallView();
         } catch (e) {
+            _catalogLoading = false;
             // 轮询静默失败
         }
     }

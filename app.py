@@ -99,16 +99,20 @@ PUBLIC_PATHS: List[str] = [
 _GUEST_GET_EXACT = {
     '/share/subscriptions',
     '/subscriptions/overview',
+    '/subscriptions/catalog',
+    '/subscriptions/catalog/list',
     '/subscriptions/tmdb/search',
     '/poster',
 }
 _GUEST_GET_PREFIXES = (
     '/subscriptions/discovery/poster/',
+    '/subscriptions/catalog/poster',
     '/static/',
 )
 _GUEST_POST_EXACT = {
     '/subscriptions/wall/subscribe',
     '/subscriptions/manual/add',
+    '/subscriptions/catalog/subscribe',
 }
 
 # 不需要 CSRF 验证的接口（如企业微信回调）

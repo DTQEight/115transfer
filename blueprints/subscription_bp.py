@@ -1,9 +1,11 @@
 """Emby 订阅域：占位发现库配置、同步、收藏订阅处理、订阅管理页。"""
+import hashlib
 import os
 import re
 import threading
 import time
 from typing import List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 from apscheduler.triggers.interval import IntervalTrigger
 from flask import Blueprint, Response, abort, jsonify, redirect, render_template, request, send_file, session
@@ -124,6 +126,128 @@ def subscription_discovery_poster(tmdb_id: int):
     ext = os.path.splitext(path)[1].lower()
     mimetype = 'image/png' if ext == '.png' else 'image/jpeg'
     return send_file(path, mimetype=mimetype, max_age=86400)
+
+
+@bp.route('/subscriptions/catalog', methods=['GET'])
+def subscription_catalog_overview():
+    """海报墙 MP 风格分类横向行数据（9 个 MoviePilot 探索分类）"""
+    try:
+        data = subscription.get_catalog_overview()
+        return jsonify(data)
+    except Exception as e:
+        logger.error(f'[海报墙分类] 获取概览失败: {e}')
+        return jsonify({'success': False, 'message': f'获取分类失败: {e}', 'categories': []}), 500
+
+
+@bp.route('/subscriptions/catalog/list', methods=['GET'])
+def subscription_catalog_list():
+    """分类详情分页接口：?category=mp_douban_top250&page=1"""
+    category = (request.args.get('category') or '').strip()
+    try:
+        page = max(1, min(50, int(request.args.get('page') or 1)))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        data = subscription.get_catalog_category_page(category, page)
+        if not data.get('success'):
+            return jsonify(data), 400
+        return jsonify(data)
+    except Exception as e:
+        logger.error(f'[海报墙分类] 获取分类 {category} 第{page}页失败: {e}')
+        return jsonify({'success': False, 'message': f'获取分类失败: {e}', 'items': [], 'has_more': False}), 500
+
+
+@bp.route('/subscriptions/catalog/subscribe', methods=['POST'])
+def subscription_catalog_subscribe():
+    """从海报墙分类卡片直接订阅；豆瓣条目先映射 TMDB，电视剧直接创建订阅"""
+    if _is_guest() and not _guest_rate_allowed('guest_subscribe', 15, 60):
+        return jsonify({'success': False, 'message': '操作过于频繁，请稍后再试'}), 429
+    if not emby.is_configured():
+        return jsonify({'success': False, 'message': '请先完成 Emby 配置'}), 400
+    tmdb_id = (request.form.get('tmdb_id') or '').strip()
+    douban_id = (request.form.get('douban_id') or '').strip()
+    title = (request.form.get('title') or '').strip()
+    year = (request.form.get('year') or '').strip()
+    media_type = (request.form.get('media_type') or 'movie').strip().lower()
+    en_title = (request.form.get('en_title') or '').strip()
+    res = subscription.subscribe_catalog_item(
+        tmdb_id=tmdb_id or None, douban_id=douban_id, title=title, year=year,
+        media_type=media_type, en_title=en_title,
+    )
+    if not res.get('success'):
+        status = 400 if 'TMDB' in str(res.get('message') or '') else 200
+        return jsonify(res), status
+    return jsonify(res)
+
+
+_ALLOWED_POSTER_HOSTS = ('image.tmdb.org',)
+_ALLOWED_POSTER_SUFFIXES = ('.doubanio.com', '.douban.com')
+
+
+def _catalog_poster_allowed(url: str) -> bool:
+    try:
+        u = urlparse(url)
+        if u.scheme not in ('http', 'https'):
+            return False
+        host = (u.hostname or '').lower()
+        return host in _ALLOWED_POSTER_HOSTS or host.endswith(_ALLOWED_POSTER_SUFFIXES)
+    except Exception:
+        return False
+
+
+@bp.route('/subscriptions/catalog/poster', methods=['GET'])
+def subscription_catalog_poster():
+    """海报墙分类海报代理缓存（TMDB / 豆瓣图片）"""
+    url = (request.args.get('url') or '').strip()
+    if not url or not _catalog_poster_allowed(url):
+        abort(404)
+    cache_dir = os.path.join(subscription.DATA_DIR, 'catalog_posters')
+    os.makedirs(cache_dir, exist_ok=True)
+    digest = hashlib.md5(url.encode('utf-8')).hexdigest()
+    cache_path = os.path.join(cache_dir, digest + '.img')
+    if not os.path.exists(cache_path):
+        import requests as _requests
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+            'Referer': 'https://movie.douban.com/' if '.douban' in url else 'https://www.themoviedb.org/',
+        }
+        content = b''
+        mimetype = ''
+        for trust_env in (True, False):
+            try:
+                s = _requests.Session()
+                s.trust_env = trust_env
+                r = s.get(url, headers=headers, timeout=15)
+                s.close()
+                if r.status_code == 200 and r.content:
+                    content = r.content
+                    mimetype = (r.headers.get('content-type') or '').split(';')[0].strip().lower()
+                    break
+            except Exception:
+                continue
+        if not content:
+            abort(404)
+        if not mimetype.startswith('image/'):
+            if content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+                mimetype = 'image/webp'
+            elif content[:8] == b'\x89PNG\r\n\x1a\n':
+                mimetype = 'image/png'
+            else:
+                mimetype = 'image/jpeg'
+        tmp = cache_path + '.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(content)
+        os.replace(tmp, cache_path)
+    else:
+        with open(cache_path, 'rb') as f:
+            head = f.read(12)
+        if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+            mimetype = 'image/webp'
+        elif head[:8] == b'\x89PNG\r\n\x1a\n':
+            mimetype = 'image/png'
+        else:
+            mimetype = 'image/jpeg'
+    return send_file(cache_path, mimetype=mimetype or 'image/jpeg', max_age=86400 * 30)
 
 
 @bp.route('/subscriptions/wall/subscribe', methods=['POST'])

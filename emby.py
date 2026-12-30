@@ -52,6 +52,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'match_include_keywords': [
         'DreamHD', 'QuickIO', 'PandaQT', 'MOMOWEB', 'ParkHD', 'Xiaomi',
         'CTRLWEB', 'CTRLHD', 'MOMOHD', 'GPTHD', 'MiniHD', 'ALT',
+        'FGT', 'CHD', 'MaxHD',
     ],
     'match_exclude_keywords': [],
     'match_min_size_gb': 0,

@@ -867,6 +867,38 @@ def _norm_text(s: str) -> str:
     return re.sub(r'[\s\W_]+', '', s, flags=re.UNICODE)
 
 
+def _title_target_matches(target: str, raw_text: str, norm_text: str) -> bool:
+    """校验候选标题是否命中订阅片名。
+
+    纯英文片名按完整单词序列匹配，避免 Zookeeper 误命中 The.Zookeepers.Wife；
+    含中文等非 ASCII 的片名使用规范化后的连续子串匹配。
+    """
+    target = str(target or '').strip()
+    if not target:
+        return False
+    if not re.search(r'[^\x00-\x7f]', target):
+        t_tokens = re.findall(r'[a-z0-9]+', target.lower())
+        c_tokens = re.findall(r'[a-z0-9]+', (raw_text or '').lower())
+        n = len(t_tokens)
+        if n == 0 or len(c_tokens) < n:
+            return False
+        return any(c_tokens[i:i + n] == t_tokens for i in range(len(c_tokens) - n + 1))
+    nt = _norm_text(target)
+    return bool(nt and nt in norm_text)
+
+
+def _candidate_year_matches(sub_year: str, raw_title: str) -> bool:
+    """候选标题带年份时校验年份（允许 ±1 年上映差异），避免同名/近名不同年份误匹配"""
+    m = re.search(r'(19|20)\d{2}', str(sub_year or ''))
+    if not m:
+        return True
+    target_year = int(m.group(0))
+    years = [int(y) for y in re.findall(r'(?<!\d)((?:19|20)\d{2})(?!\d)', raw_title or '')]
+    if not years:
+        return True
+    return any(abs(y - target_year) <= 1 for y in years)
+
+
 def _keyword_hit(keyword: str, text: str) -> bool:
     """匹配自定义关键词；短英文词按词边界匹配，避免 ALT 命中 salt 之类误判"""
     kw = (keyword or '').strip().lower()
@@ -1012,13 +1044,16 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
         seen.add(h)
         uniq.append(c)
 
-    targets = [_norm_text(sub.get('title') or ''), _norm_text(sub.get('original_title') or '')]
-    targets = [t for t in targets if t]
+    targets: List[str] = []
+    for t in (sub.get('title') or '', sub.get('original_title') or ''):
+        t = str(t).strip()
+        if t and t not in targets:
+            targets.append(t)
     # 自定义匹配规则：附加匹配关键词（别名）扩展片名匹配
     for kw in (cfg.get('match_keywords') or []):
-        nkw = _norm_text(str(kw))
-        if nkw and nkw not in targets:
-            targets.append(nkw)
+        kw = str(kw).strip()
+        if kw and kw not in targets:
+            targets.append(kw)
     include_kws = [str(x).strip().lower() for x in (cfg.get('match_include_keywords') or []) if str(x).strip()]
     exclude_kws = [str(x).strip().lower() for x in (cfg.get('match_exclude_keywords') or []) if str(x).strip()]
     try:
@@ -1048,8 +1083,10 @@ def _search_best_candidate(sub: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[Op
         if exclude_kws and any(_keyword_hit(k, low) for k in exclude_kws):
             rule_skipped += 1
             continue
+        if not _candidate_year_matches(str(sub.get('year') or ''), title):
+            continue
         norm = _norm_text(title + ' ' + desc)
-        if not any(t in norm for t in targets):
+        if not any(_title_target_matches(t, low, norm) for t in targets):
             continue
         if min_seeders > 0 and 'seeders' in c:
             try:

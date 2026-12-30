@@ -206,6 +206,17 @@
 </div>
 {% endif %}
 
+<div id="wallFilterRow" style="display:none;">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div class="btn-group btn-group-sm" role="group">
+            <button type="button" class="btn btn-outline-primary wall-filter-btn active" data-filter="all" onclick="setWallFilter('all')">全部 <span id="cntAll">0</span></button>
+            <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="unsub" onclick="setWallFilter('unsub')">未订阅 <span id="cntUnsub">0</span></button>
+            <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="sub" onclick="setWallFilter('sub')">已订阅 <span id="cntSub">0</span></button>
+        </div>
+        <div id="wallConfigAlert" class="small"></div>
+    </div>
+</div>
+
 <div id="wallCategories"></div>
 
 <div id="catDetailSection" style="display:none;">
@@ -229,20 +240,13 @@
     </div>
 </div>
 
-<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" id="wallFilterRow" style="display:none;">
-    <div class="btn-group btn-group-sm" role="group">
-        <button type="button" class="btn btn-outline-primary wall-filter-btn active" data-filter="all" onclick="setWallFilter('all')">全部 <span id="cntAll">0</span></button>
-        <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="unsub" onclick="setWallFilter('unsub')">未订阅 <span id="cntUnsub">0</span></button>
-        <button type="button" class="btn btn-outline-primary wall-filter-btn" data-filter="sub" onclick="setWallFilter('sub')">已订阅 <span id="cntSub">0</span></button>
+<div id="wallSearchBanner" style="display:none;">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div class="small text-muted" id="wallSearchBannerText"></div>
+        <button class="btn btn-outline-secondary btn-sm" type="button" onclick="exitSearchMode()">
+            <i class="bi bi-x-lg me-1"></i>清空返回海报墙
+        </button>
     </div>
-    <div id="wallConfigAlert" class="small"></div>
-</div>
-
-<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" id="wallSearchBanner" style="display:none;">
-    <div class="small text-muted" id="wallSearchBannerText"></div>
-    <button class="btn btn-outline-secondary btn-sm" type="button" onclick="exitSearchMode()">
-        <i class="bi bi-x-lg me-1"></i>清空返回海报墙
-    </button>
 </div>
 
 <div id="wallGrid" class="wall-grid" style="display:none;"></div>
@@ -405,7 +409,7 @@
         document.querySelectorAll('.wall-filter-btn').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.filter === f);
         });
-        renderWall();
+        renderCategories();
     }
 
     function exitSearchMode() {
@@ -462,9 +466,7 @@
         if (_searchMode) { renderSearchResults(); return; }
         const grid = document.getElementById('wallGrid');
         const empty = document.getElementById('wallEmpty');
-        let list = _wallItems;
-        if (_wallFilter === 'unsub') list = list.filter(d => !_wallSubMap[d.tmdb_id]);
-        if (_wallFilter === 'sub') list = list.filter(d => !!_wallSubMap[d.tmdb_id]);
+        const list = _wallItems;
         document.getElementById('wallLoadMore').style.display = 'none';
         if (!list.length) {
             grid.innerHTML = '';
@@ -502,7 +504,7 @@
             cats.style.display = 'none';
             catDetail.style.display = 'none';
             banner.style.display = 'none';
-            filterRow.style.display = '';
+            filterRow.style.display = 'none';
             grid.style.display = '';
             loadMore.style.display = 'none';
             renderWall();
@@ -521,7 +523,7 @@
         }
         cats.style.display = '';
         catDetail.style.display = 'none';
-        filterRow.style.display = 'none';
+        filterRow.style.display = '';
         banner.style.display = 'none';
         grid.style.display = 'none';
         empty.style.display = 'none';
@@ -583,8 +585,52 @@
             '</div>';
     }
 
+    function catalogItemUniqueKey(it) {
+        const mt = it.media_type || 'movie';
+        if (it.tmdb_id) return mt + ':tmdb:' + it.tmdb_id;
+        if (it.douban_id) return mt + ':douban:' + it.douban_id;
+        return mt + ':title:' + (it.title || '') + ':' + (it.year || '');
+    }
+
+    function buildDiscoveryRowItems() {
+        return _wallItems.map(d => ({
+            key: 'disc:' + d.tmdb_id,
+            tmdb_id: d.tmdb_id,
+            douban_id: '',
+            media_type: 'movie',
+            title: d.title || '',
+            original_title: d.original_title || '',
+            year: d.year || '',
+            vote_average: d.vote_average || 0,
+            poster_url: d.poster_url || '',
+            detail_link: '',
+            resolved: true,
+        }));
+    }
+
+    function updateCatalogFilterStats() {
+        const seen = new Map();
+        const addItems = (items) => {
+            (items || []).forEach(it => {
+                const k = catalogItemUniqueKey(it);
+                if (!seen.has(k)) seen.set(k, it);
+            });
+        };
+        _catalogRows.forEach(c => addItems(c.items || []));
+        addItems(buildDiscoveryRowItems());
+        const allItems = Array.from(seen.values());
+        const subCount = allItems.filter(it => it.tmdb_id && _wallSubMap[it.tmdb_id]).length;
+        const elAll = document.getElementById('cntAll');
+        const elUnsub = document.getElementById('cntUnsub');
+        const elSub = document.getElementById('cntSub');
+        if (elAll) elAll.textContent = allItems.length;
+        if (elUnsub) elUnsub.textContent = allItems.length - subCount;
+        if (elSub) elSub.textContent = subCount;
+    }
+
     function renderCategories() {
         const container = document.getElementById('wallCategories');
+        updateCatalogFilterStats();
         if (_catalogLoading && !_catalogRows.length) {
             container.innerHTML = '<div class="text-center text-muted py-5"><div class="spinner-border spinner-border-sm me-2"></div>正在加载分类海报...</div>';
             return;
@@ -594,7 +640,10 @@
             html += '<div class="alert alert-warning small">' + escapeHtml(_catalogError) + '</div>';
         }
         _catalogRows.forEach(cat => {
-            const items = (cat.items || []).slice(0, 20);
+            let items = (cat.items || []).slice();
+            if (_wallFilter === 'unsub') items = items.filter(it => !(it.tmdb_id && _wallSubMap[it.tmdb_id]));
+            if (_wallFilter === 'sub') items = items.filter(it => !!(it.tmdb_id && _wallSubMap[it.tmdb_id]));
+            items = items.slice(0, 20);
             if (!items.length) return;
             html += '<div class="catalog-row">' +
                 '<div class="catalog-row-header">' +
@@ -605,29 +654,28 @@
                 '</div>';
         });
         if (_wallItems.length) {
-            const discItems = _wallItems.slice(0, 20).map(d => ({
-                key: 'disc:' + d.tmdb_id,
-                tmdb_id: d.tmdb_id,
-                douban_id: '',
-                media_type: 'movie',
-                title: d.title || '',
-                original_title: d.original_title || '',
-                year: d.year || '',
-                vote_average: d.vote_average || 0,
-                poster_url: d.poster_url || '',
-                detail_link: '',
-                resolved: true,
-            }));
-            html += '<div class="catalog-row">' +
-                '<div class="catalog-row-header">' +
-                    '<div class="catalog-row-title">待订阅发现</div>' +
-                    '<button class="btn btn-link btn-sm catalog-row-more p-0" type="button" onclick="openCatalogDetail(\'discovery\')">更多 <i class="bi bi-chevron-right"></i></button>' +
-                '</div>' +
-                '<div class="catalog-scroll">' + discItems.map(catalogCardHtml).join('') + '</div>' +
-                '</div>';
+            let discItems = buildDiscoveryRowItems();
+            if (_wallFilter === 'unsub') discItems = discItems.filter(it => !(it.tmdb_id && _wallSubMap[it.tmdb_id]));
+            if (_wallFilter === 'sub') discItems = discItems.filter(it => !!(it.tmdb_id && _wallSubMap[it.tmdb_id]));
+            discItems = discItems.slice(0, 20);
+            if (discItems.length) {
+                html += '<div class="catalog-row">' +
+                    '<div class="catalog-row-header">' +
+                        '<div class="catalog-row-title">待订阅发现</div>' +
+                        '<button class="btn btn-link btn-sm catalog-row-more p-0" type="button" onclick="openCatalogDetail(\'discovery\')">更多 <i class="bi bi-chevron-right"></i></button>' +
+                    '</div>' +
+                    '<div class="catalog-scroll">' + discItems.map(catalogCardHtml).join('') + '</div>' +
+                    '</div>';
+            }
         }
         if (!html) {
-            html = '<div class="text-center text-muted py-5"><i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>暂无海报墙分类数据</div>';
+            if (_wallFilter === 'unsub') {
+                html = '<div class="text-center text-muted py-5"><i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>当前海报墙中的影片都已订阅</div>';
+            } else if (_wallFilter === 'sub') {
+                html = '<div class="text-center text-muted py-5"><i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>当前海报墙分类中暂无已订阅影片</div>';
+            } else {
+                html = '<div class="text-center text-muted py-5"><i class="bi bi-film fs-1 d-block mb-2 opacity-50"></i>暂无海报墙分类数据</div>';
+            }
         }
         container.innerHTML = html;
     }

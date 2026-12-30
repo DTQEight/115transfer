@@ -601,7 +601,7 @@
             key: 'disc:' + d.tmdb_id,
             tmdb_id: d.tmdb_id,
             douban_id: '',
-            media_type: 'movie',
+            media_type: d.media_type || 'movie',
             title: d.title || '',
             original_title: d.original_title || '',
             year: d.year || '',
@@ -837,6 +837,8 @@
         params.set('year', item.year || '');
         params.set('media_type', item.media_type || 'movie');
         params.set('en_title', item.original_title || '');
+        if (item.poster_original) params.set('poster_original', item.poster_original);
+        if (item.poster_url) params.set('poster_url', item.poster_url);
         try {
             const resp = await apiFetch('/subscriptions/catalog/subscribe', { method: 'POST', body: params.toString() });
             const r = await resp.json();

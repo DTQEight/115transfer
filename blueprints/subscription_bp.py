@@ -117,10 +117,14 @@ def subscriptions_settings_page():
     return render_template('subscription_settings.html', version=VERSION)
 
 
-@bp.route('/subscriptions/discovery/poster/<int:tmdb_id>')
-def subscription_discovery_poster(tmdb_id: int):
-    """返回占位发现条目的本地海报图片"""
-    path = subscription.get_discovery_poster_path(tmdb_id)
+@bp.route('/subscriptions/discovery/poster/<tmdb_id>')
+def subscription_discovery_poster(tmdb_id):
+    """返回占位发现条目的本地海报图片（兼容 synthetic 负数 ID）"""
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        abort(404)
+    path = subscription.get_discovery_poster_path(tid)
     if not path:
         abort(404)
     ext = os.path.splitext(path)[1].lower()
@@ -170,9 +174,12 @@ def subscription_catalog_subscribe():
     year = (request.form.get('year') or '').strip()
     media_type = (request.form.get('media_type') or 'movie').strip().lower()
     en_title = (request.form.get('en_title') or '').strip()
+    poster_url = (request.form.get('poster_url') or '').strip()
+    poster_original = (request.form.get('poster_original') or '').strip()
     res = subscription.subscribe_catalog_item(
         tmdb_id=tmdb_id or None, douban_id=douban_id, title=title, year=year,
         media_type=media_type, en_title=en_title,
+        poster_url=poster_url, poster_original=poster_original,
     )
     if not res.get('success'):
         status = 400 if 'TMDB' in str(res.get('message') or '') else 200
@@ -589,6 +596,7 @@ def subscription_overview():
                 'original_title': d.get('original_title'),
                 'year': d.get('year'),
                 'status': d.get('status'),
+                'media_type': d.get('media_type') or 'movie',
                 'poster_url': d.get('poster_url'),
             })
         counts = ((data.get('stats') or {}).get('subscriptions') or {})

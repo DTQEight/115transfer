@@ -10,6 +10,7 @@
 import json
 import logging
 import os
+import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -39,6 +40,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'user_ids': [],
     # 占位文件输出目录（需与 Emby 媒体库目录映射为同一路径）
     'library_dir': os.path.join(DATA_DIR, 'discover_library'),
+    # 电视剧占位库（Emby 电影库无法展示剧集，单独建一个剧集占位库）
+    'discover_tv_library_id': '',
+    'discover_tv_library_name': '待订阅剧集',
+    'discover_tv_library_dir': os.path.join(DATA_DIR, 'discover_tv_library'),
+    'discover_tv_emby_path': '',
     # 占位播放地址：Emby 可访问的 115transfer 占位视频 URL
     'placeholder_video_url': '',
     'max_items': 120,
@@ -351,8 +357,12 @@ def get_favorites_in_library(user_id: str, library_id: str,
 
 
 def remove_favorite_by_tmdb(tmdb_id: int, library_id: str,
-                            base_url: str, api_key: str) -> int:
-    """取消占位库中指定 TMDB 影片在所有用户下的收藏，避免收藏轮询重新订阅"""
+                            base_url: str, api_key: str,
+                            title: str = '', year: str = '') -> int:
+    """取消占位库中指定条目的收藏，避免收藏轮询重新订阅
+
+    优先按 TMDB ID 匹配；未映射 TMDB 的合成条目回退按规范化片名+年份匹配。
+    """
     if not base_url or not api_key or not library_id:
         return 0
     users, err = get_users(base_url, api_key)
@@ -361,6 +371,23 @@ def remove_favorite_by_tmdb(tmdb_id: int, library_id: str,
         return 0
     removed = 0
     target = str(tmdb_id)
+    target_title = re.sub(r'[\s\W_]+', '', str(title or '').lower(), flags=re.UNICODE)
+    target_year = str(year or '').strip()[:4]
+
+    def _matches(it: Dict[str, Any]) -> bool:
+        if str(it.get('tmdb_id') or '') == target:
+            return True
+        if not target_title:
+            return False
+        it_title = re.sub(r'[\s\W_]+', '', str(it.get('title') or '').lower(), flags=re.UNICODE)
+        if it_title != target_title:
+            return False
+        if target_year.isdigit():
+            it_year = str(it.get('year') or '').strip()[:4]
+            if it_year.isdigit():
+                return abs(int(it_year) - int(target_year)) <= 1
+        return True
+
     for u in users:
         uid = u.get('id') or ''
         if not uid:
@@ -369,7 +396,7 @@ def remove_favorite_by_tmdb(tmdb_id: int, library_id: str,
         if ferr:
             continue
         for it in favs:
-            if str(it.get('tmdb_id') or '') != target:
+            if not _matches(it):
                 continue
             item_id = str(it.get('id') or '')
             if not item_id:
@@ -390,7 +417,7 @@ def _get_items_in_library_for_user(user_id: str, library_id: str,
                                    base_url: str, api_key: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     params = {
         'ParentId': library_id,
-        'IncludeItemTypes': 'Movie',
+        'IncludeItemTypes': 'Movie,Series',
         'Recursive': 'true',
         'Fields': 'ProviderIds,ProductionYear,UserData',
         'EnableImages': 'false',
@@ -461,6 +488,87 @@ def resolve_discover_library_id(config: Optional[Dict[str, Any]] = None,
                 update_config(_save)
             return lib_id, None
     return '', f'未在 Emby 找到名为「{target}」的媒体库，请先在 Emby 创建并添加该媒体库'
+
+
+def _get_virtual_folders_raw(base_url: str, api_key: str) -> List[Dict[str, Any]]:
+    try:
+        resp = _request('GET', '/Library/VirtualFolders', base_url, api_key, timeout=10)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        entries = data if isinstance(data, list) else (data.get('Items') if isinstance(data, dict) else [])
+        return [x for x in (entries or []) if isinstance(x, dict)]
+    except Exception:
+        return []
+
+
+def resolve_discover_tv_library_id(config: Optional[Dict[str, Any]] = None,
+                                   base_url: Optional[str] = None,
+                                   api_key: Optional[str] = None,
+                                   create: bool = True) -> Tuple[str, Optional[str]]:
+    """解析（必要时自动创建）Emby 剧集占位库「待订阅剧集」"""
+    cfg = config if config is not None else get_config()
+    cached = str(cfg.get('discover_tv_library_id') or '').strip()
+    if cached:
+        return cached, None
+    base = base_url or (cfg.get('base_url') or '').strip()
+    key = api_key or get_api_key(cfg)
+    if not base or not key:
+        return '', '未配置 Emby'
+    target_name = str(cfg.get('discover_tv_library_name') or '待订阅剧集').strip()
+    folders = _get_virtual_folders_raw(base, key)
+    for it in folders:
+        if str(it.get('Name') or '') == target_name:
+            lib_id = str(it.get('ItemId') or it.get('Id') or '')
+            if lib_id:
+                locs = it.get('Locations') or []
+                def _save(c: Dict[str, Any]) -> None:
+                    c['discover_tv_library_id'] = lib_id
+                    if locs:
+                        c['discover_tv_emby_path'] = str(locs[0])
+                update_config(_save)
+                return lib_id, None
+    if not create:
+        return '', f'未在 Emby 找到名为「{target_name}」的剧集占位库'
+    tv_dir = str(cfg.get('discover_tv_library_dir') or os.path.join(DATA_DIR, 'discover_tv_library')).strip()
+    try:
+        os.makedirs(tv_dir, exist_ok=True)
+    except Exception:
+        pass
+    emby_tv_path = str(cfg.get('discover_tv_emby_path') or '').strip()
+    if not emby_tv_path:
+        movie_id = str(cfg.get('discover_library_id') or '').strip()
+        target_movie_name = str(cfg.get('discover_library_name') or '待订阅').strip()
+        movie_path = ''
+        for it in folders:
+            if (movie_id and str(it.get('ItemId') or '') == movie_id) or str(it.get('Name') or '') == target_movie_name:
+                locs = it.get('Locations') or []
+                if locs:
+                    movie_path = str(locs[0])
+                    break
+        if movie_path:
+            emby_tv_path = os.path.dirname(movie_path).rstrip('/') + '/' + os.path.basename(tv_dir)
+    if not emby_tv_path:
+        return '', '无法推导 Emby 剧集占位库路径'
+    resp = _request('POST', '/Library/VirtualFolders', base, key, params={
+        'name': target_name,
+        'collectionType': 'tvshows',
+        'paths': emby_tv_path,
+        'refreshLibrary': 'true',
+    }, timeout=30)
+    if resp.status_code not in (200, 204):
+        return '', f'创建 Emby 剧集占位库失败，状态码: {resp.status_code}'
+    folders = _get_virtual_folders_raw(base, key)
+    for it in folders:
+        if str(it.get('Name') or '') == target_name:
+            lib_id = str(it.get('ItemId') or it.get('Id') or '')
+            if lib_id:
+                def _save2(c: Dict[str, Any]) -> None:
+                    c['discover_tv_library_id'] = lib_id
+                    c['discover_tv_emby_path'] = emby_tv_path
+                update_config(_save2)
+                return lib_id, None
+    return '', '创建 Emby 剧集占位库后未找到该库'
 
 
 def test_connection(base_url: str, api_key: str) -> Tuple[bool, str]:

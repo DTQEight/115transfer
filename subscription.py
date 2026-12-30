@@ -10,6 +10,7 @@
 """
 import concurrent.futures
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -161,7 +162,8 @@ def _ensure_db() -> None:
                     folder_name TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL DEFAULT ''
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    media_type TEXT NOT NULL DEFAULT 'movie'
                 )
             ''')
             conn.execute('''
@@ -185,7 +187,8 @@ def _ensure_db() -> None:
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
-                    completed_at TEXT NOT NULL DEFAULT ''
+                    completed_at TEXT NOT NULL DEFAULT '',
+                    media_type TEXT NOT NULL DEFAULT 'movie'
                 )
             ''')
             conn.execute('''
@@ -202,6 +205,10 @@ def _ensure_db() -> None:
                     created_at TEXT NOT NULL DEFAULT ''
                 )
             ''')
+            for tbl in ('discovery_items', 'subscriptions'):
+                cols = {r[1] for r in conn.execute(f'PRAGMA table_info({tbl})').fetchall()}
+                if 'media_type' not in cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN media_type TEXT NOT NULL DEFAULT 'movie'")
             conn.commit()
         finally:
             conn.close()
@@ -307,101 +314,134 @@ def _save_detail_cache(cache: Dict[str, Any]) -> None:
         logger.warning(f'[订阅发现库] 写入 TMDB 详情缓存失败: {e}')
 
 
-def _fetch_detail(tmdb_id: int, cache: Dict[str, Any]) -> Dict[str, Any]:
-    key = str(tmdb_id)
+def _fetch_detail(tmdb_id: int, cache: Dict[str, Any], media_type: str = 'movie') -> Dict[str, Any]:
+    mt = 'tv' if str(media_type or '').lower() == 'tv' else 'movie'
+    key = f'tv:{tmdb_id}' if mt == 'tv' else str(tmdb_id)
     now_ts = time.time()
     cached = cache.get(key)
     if isinstance(cached, dict) and cached.get('data') and now_ts - float(cached.get('ts') or 0) < 7 * 86400:
         return cached['data']
     data: Dict[str, Any] = {}
     try:
-        detail = _tmdb_get(f'/movie/{tmdb_id}', {'append_to_response': 'external_ids'})
-        data = {
-            'title': detail.get('title') or detail.get('original_title') or '',
-            'original_title': detail.get('original_title') or '',
-            'overview': detail.get('overview') or '',
-            'release_date': detail.get('release_date') or '',
-            'poster_path': detail.get('poster_path') or '',
-            'backdrop_path': detail.get('backdrop_path') or '',
-            'vote_average': detail.get('vote_average') or 0,
-            'runtime': detail.get('runtime') or 0,
-            'tagline': detail.get('tagline') or '',
-            'status': detail.get('status') or '',
-            'genres': [g.get('name') for g in (detail.get('genres') or []) if g.get('name')],
-            'imdb_id': ((detail.get('external_ids') or {}).get('imdb_id')) or '',
-        }
+        if mt == 'tv':
+            detail = _tmdb_get(f'/tv/{tmdb_id}', {'append_to_response': 'external_ids'})
+            runtimes = detail.get('episode_run_time') or []
+            data = {
+                'title': detail.get('name') or detail.get('original_name') or '',
+                'original_title': detail.get('original_name') or '',
+                'overview': detail.get('overview') or '',
+                'release_date': detail.get('first_air_date') or '',
+                'poster_path': detail.get('poster_path') or '',
+                'backdrop_path': detail.get('backdrop_path') or '',
+                'vote_average': detail.get('vote_average') or 0,
+                'runtime': runtimes[0] if runtimes else 0,
+                'tagline': detail.get('tagline') or '',
+                'status': detail.get('status') or '',
+                'genres': [g.get('name') for g in (detail.get('genres') or []) if g.get('name')],
+                'imdb_id': ((detail.get('external_ids') or {}).get('imdb_id')) or '',
+            }
+        else:
+            detail = _tmdb_get(f'/movie/{tmdb_id}', {'append_to_response': 'external_ids'})
+            data = {
+                'title': detail.get('title') or detail.get('original_title') or '',
+                'original_title': detail.get('original_title') or '',
+                'overview': detail.get('overview') or '',
+                'release_date': detail.get('release_date') or '',
+                'poster_path': detail.get('poster_path') or '',
+                'backdrop_path': detail.get('backdrop_path') or '',
+                'vote_average': detail.get('vote_average') or 0,
+                'runtime': detail.get('runtime') or 0,
+                'tagline': detail.get('tagline') or '',
+                'status': detail.get('status') or '',
+                'genres': [g.get('name') for g in (detail.get('genres') or []) if g.get('name')],
+                'imdb_id': ((detail.get('external_ids') or {}).get('imdb_id')) or '',
+            }
         cache[key] = {'ts': now_ts, 'data': data}
     except Exception as e:
-        logger.warning(f'[订阅发现库] 获取 TMDB 详情失败 tmdb_id={tmdb_id}: {e}')
+        logger.warning(f'[订阅发现库] 获取 TMDB 详情失败 {mt} tmdb_id={tmdb_id}: {e}')
         if isinstance(cached, dict) and cached.get('data'):
             return cached['data']
     return data
 
 
 def _collect_mp_catalog_raw_items(cfg: Dict[str, Any], max_items: int) -> Optional[List[Dict[str, Any]]]:
-    """从 MoviePilot 探索分类海报墙收集电影候选，与订阅页海报墙保持一致。
+    """从 MoviePilot 探索分类海报墙收集全部电影+电视剧候选（含暂未映射 TMDB 的豆瓣条目）。
 
-    豆瓣条目会按片名+年份映射 TMDB ID；电视剧分类不进入 Emby 电影占位库。
+    未映射 TMDB 的豆瓣条目使用稳定的负数占位 ID 进入占位库并支持收藏/订阅。
     """
     import moviepilot
     if not moviepilot.is_configured(moviepilot.get_config()):
         return None
     overview = get_catalog_overview()
-    movie_items: List[Dict[str, Any]] = []
+
+    def _cat_mt(it: Dict[str, Any]) -> str:
+        return 'tv' if str(it.get('media_type') or it.get('type') or '').lower() in ('tv', 'series') else 'movie'
+
+    catalog_items: List[Dict[str, Any]] = []
     seen_keys = set()
     for cat in (overview.get('categories') or []):
         for it in (cat.get('items') or []):
-            if it.get('media_type') != 'movie':
-                continue
+            mt = _cat_mt(it)
             tid = it.get('tmdb_id')
-            key = ('tmdb', int(tid)) if tid else (
-                'douban', str(it.get('douban_id') or it.get('title') or ''), str(it.get('year') or '')
-            )
+            if tid and int(tid) > 0:
+                key = ('tmdb', mt, int(tid))
+            elif it.get('douban_id'):
+                key = ('douban', mt, str(it.get('douban_id')))
+            else:
+                key = ('title', mt, str(it.get('title') or ''), str(it.get('year') or ''))
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            movie_items.append(it)
-    if not movie_items:
+            catalog_items.append(it)
+    if not catalog_items:
         return None
-    unresolved = [it for it in movie_items if not it.get('tmdb_id')]
+    unresolved = [it for it in catalog_items if not (it.get('tmdb_id') and int(it.get('tmdb_id')) > 0)]
     if unresolved:
+        def _resolve_one(it: Dict[str, Any]):
+            mt = _cat_mt(it)
+            return it, resolve_catalog_item_tmdb(
+                str(it.get('douban_id') or ''), str(it.get('title') or ''),
+                str(it.get('year') or ''), mt,
+                str(it.get('original_title') or ''), True,
+            )
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-            fut_map = {
-                pool.submit(
-                    resolve_catalog_item_tmdb,
-                    str(it.get('douban_id') or ''), str(it.get('title') or ''),
-                    str(it.get('year') or ''), 'movie',
-                    str(it.get('original_title') or ''), True,
-                ): it
-                for it in unresolved
-            }
-            for fut in concurrent.futures.as_completed(fut_map):
-                it = fut_map[fut]
+            for it, tid in pool.map(_resolve_one, unresolved):
                 try:
-                    tid = fut.result()
-                except Exception as e:
-                    logger.warning(f'[订阅发现库] 映射豆瓣条目「{it.get("title")}」失败: {e}')
-                    tid = None
-                if tid:
-                    it['tmdb_id'] = int(tid)
+                    tid = int(tid) if tid else 0
+                except (TypeError, ValueError):
+                    tid = 0
+                if tid > 0:
+                    it['tmdb_id'] = tid
+                    it['resolved'] = True
+                    it['synthetic'] = False
     raw_items: List[Dict[str, Any]] = []
     seen_ids = set()
-    for it in movie_items:
-        tid = it.get('tmdb_id')
+    for it in catalog_items:
+        mt = _cat_mt(it)
+        try:
+            tid = int(it.get('tmdb_id') or 0)
+        except (TypeError, ValueError):
+            tid = 0
         if not tid:
-            continue
-        tid = int(tid)
+            tid = _catalog_synthetic_tmdb_id(
+                str(it.get('douban_id') or ''), str(it.get('title') or ''),
+                str(it.get('year') or ''), mt,
+            )
         if tid in seen_ids:
             continue
         seen_ids.add(tid)
+        resolved = tid > 0
         raw_items.append({
             'tmdb_id': tid,
+            'media_type': mt,
+            'synthetic': not resolved,
+            'douban_id': str(it.get('douban_id') or ''),
             'title': str(it.get('title') or '').strip(),
             'original_title': str(it.get('original_title') or '').strip(),
             'release_date': '',
             'year': str(it.get('year') or '').strip(),
             'overview': '',
-            'poster_path': '',
+            'poster_path': '' if resolved else str(it.get('poster_original') or ''),
             'backdrop_path': '',
             'vote_average': it.get('vote_average') or 0,
             'genres': [],
@@ -409,9 +449,17 @@ def _collect_mp_catalog_raw_items(cfg: Dict[str, Any], max_items: int) -> Option
             'imdb_id': '',
             'tagline': '',
         })
-        if len(raw_items) >= max_items:
+        if len(raw_items) >= max(max_items, 500):
             break
     return raw_items or None
+
+
+def _item_media_type(item: Dict[str, Any]) -> str:
+    return 'tv' if str(item.get('media_type') or '').lower() == 'tv' else 'movie'
+
+
+def _detail_cache_key(tmdb_id: int, media_type: str = 'movie') -> str:
+    return f'tv:{tmdb_id}' if media_type == 'tv' else str(tmdb_id)
 
 
 def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -427,8 +475,10 @@ def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     max_items = max(10, min(500, max_items))
 
     raw_items: List[Dict[str, Any]] = []
+    used_mp = False
     try:
         raw_items = _collect_mp_catalog_raw_items(cfg, max_items) or []
+        used_mp = bool(raw_items)
     except Exception as e:
         logger.warning(f'[订阅发现库] 从 MoviePilot 探索分类获取候选失败，回退 TMDB 列表: {e}')
         raw_items = []
@@ -451,6 +501,9 @@ def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
                     seen.add(tid)
                     raw_items.append({
                         'tmdb_id': int(tid),
+                        'media_type': 'movie',
+                        'synthetic': False,
+                        'douban_id': '',
                         'title': (r.get('title') or r.get('name') or '').strip(),
                         'original_title': (r.get('original_title') or r.get('original_name') or '').strip(),
                         'release_date': r.get('release_date') or '',
@@ -473,17 +526,29 @@ def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not raw_items:
         raise RuntimeError('TMDB 未返回任何候选影片')
 
-    raw_items = raw_items[:max_items]
+    if not used_mp:
+        raw_items = raw_items[:max_items]
     with _DETAIL_CACHE_LOCK:
         cache = _load_detail_cache()
-    missing = [it['tmdb_id'] for it in raw_items
-               if not (isinstance(cache.get(str(it['tmdb_id'])), dict)
-                       and (cache.get(str(it['tmdb_id'])) or {}).get('data')
-                       and time.time() - float((cache.get(str(it['tmdb_id'])) or {}).get('ts') or 0) < 7 * 86400)]
+
+    def _has_detail(tid: int, mt: str) -> bool:
+        entry = cache.get(_detail_cache_key(tid, mt))
+        return isinstance(entry, dict) and bool(entry.get('data')) and (
+            time.time() - float(entry.get('ts') or 0) < 7 * 86400
+        )
+
+    missing: List[Tuple[int, str]] = []
+    for it in raw_items:
+        tid = int(it.get('tmdb_id') or 0)
+        if tid <= 0:
+            continue
+        mt = _item_media_type(it)
+        if not _has_detail(tid, mt):
+            missing.append((tid, mt))
     if missing:
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(lambda tid: _fetch_detail(tid, cache), missing))
+                list(pool.map(lambda pair: _fetch_detail(pair[0], cache, pair[1]), missing))
         except Exception as e:
             logger.warning(f'[订阅发现库] 并发获取 TMDB 详情异常: {e}')
         with _DETAIL_CACHE_LOCK:
@@ -491,13 +556,17 @@ def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     out: List[Dict[str, Any]] = []
     for it in raw_items:
-        detail = (cache.get(str(it['tmdb_id'])) or {}).get('data') or {}
+        tid = int(it.get('tmdb_id') or 0)
+        mt = _item_media_type(it)
+        detail = {}
+        if tid > 0:
+            detail = (cache.get(_detail_cache_key(tid, mt)) or {}).get('data') or {}
         if detail:
             it['title'] = detail.get('title') or it['title']
             it['original_title'] = detail.get('original_title') or it['original_title']
             it['overview'] = detail.get('overview') or it['overview']
             it['release_date'] = detail.get('release_date') or it['release_date']
-            it['year'] = str(it['release_date'] or '')[:4]
+            it['year'] = str(it['release_date'] or it.get('year') or '')[:4]
             it['poster_path'] = detail.get('poster_path') or it['poster_path']
             it['backdrop_path'] = detail.get('backdrop_path') or it['backdrop_path']
             it['vote_average'] = detail.get('vote_average') or it['vote_average']
@@ -505,6 +574,7 @@ def _fetch_candidates(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             it['runtime'] = detail.get('runtime') or 0
             it['imdb_id'] = detail.get('imdb_id') or ''
             it['tagline'] = detail.get('tagline') or ''
+        it.setdefault('media_type', mt)
         out.append(it)
     return out
 
@@ -517,14 +587,26 @@ def _safe_filename(name: str) -> str:
     return s[:90].strip(' .')
 
 
+def _placeholder_id_suffix(item: Dict[str, Any]) -> str:
+    tid = int(item.get('tmdb_id') or 0)
+    if tid > 0:
+        return f'tmdbid-{tid}'
+    did = str(item.get('douban_id') or '').strip()
+    if did:
+        return f'doubanid-{did}'
+    return f'wallid-{abs(tid)}'
+
+
 def _folder_base_name(item: Dict[str, Any]) -> str:
     title = _safe_filename(item.get('title') or item.get('original_title') or '')
     if not title:
-        title = f"movie-{item['tmdb_id']}"
+        mt = _item_media_type(item)
+        title = f"{mt}-{abs(int(item.get('tmdb_id') or 0))}"
     year = str(item.get('year') or '')[:4]
+    suffix = _placeholder_id_suffix(item)
     if year:
-        return f"{title} ({year}) [tmdbid-{item['tmdb_id']}]"
-    return f"{title} [tmdbid-{item['tmdb_id']}]"
+        return f"{title} ({year}) [{suffix}]"
+    return f"{title} [{suffix}]"
 
 
 def _build_nfo(item: Dict[str, Any]) -> str:
@@ -561,14 +643,64 @@ def _build_nfo(item: Dict[str, Any]) -> str:
         for g in genres:
             lines.append(f'    <genre>{escape(str(g))}</genre>')
         lines.append('  </genres>')
-    lines.append(f'  <tmdbid>{tmdb_id}</tmdbid>')
-    if imdb_id:
-        lines.append(f'  <imdbid>{escape(imdb_id)}</imdbid>')
-    lines.append(f'  <uniqueid type="tmdb" default="true">{tmdb_id}</uniqueid>')
-    if imdb_id:
-        lines.append(f'  <uniqueid type="imdb">{escape(imdb_id)}</uniqueid>')
+    if tmdb_id > 0:
+        lines.append(f'  <tmdbid>{tmdb_id}</tmdbid>')
+        if imdb_id:
+            lines.append(f'  <imdbid>{escape(imdb_id)}</imdbid>')
+        lines.append(f'  <uniqueid type="tmdb" default="true">{tmdb_id}</uniqueid>')
+        if imdb_id:
+            lines.append(f'  <uniqueid type="imdb">{escape(imdb_id)}</uniqueid>')
+    else:
+        did = str(item.get('douban_id') or '').strip()
+        if did:
+            lines.append(f'  <uniqueid type="douban" default="true">{escape(did)}</uniqueid>')
     lines.append('  <tag>待订阅</tag>')
     lines.append('</movie>')
+    return '\n'.join(lines) + '\n'
+
+
+def _build_tvshow_nfo(item: Dict[str, Any]) -> str:
+    title = escape(str(item.get('title') or ''))
+    original = escape(str(item.get('original_title') or ''))
+    year = escape(str(item.get('year') or '')[:4])
+    release_date = escape(str(item.get('release_date') or ''))
+    overview = escape(str(item.get('overview') or ''))
+    runtime = int(item.get('runtime') or 0)
+    rating = float(item.get('vote_average') or 0)
+    tmdb_id = int(item.get('tmdb_id') or 0)
+    genres = item.get('genres') or []
+    lines = [
+        '<?xml version="1.0" encoding="utf-8" standalone="yes"?>',
+        '<tvshow>',
+        f'  <title>{title}</title>',
+        f'  <originaltitle>{original}</originaltitle>',
+        f'  <sorttitle>{title}</sorttitle>',
+        f'  <year>{year}</year>',
+    ]
+    if release_date:
+        lines.append(f'  <premiered>{release_date}</premiered>')
+        lines.append(f'  <releasedate>{release_date}</releasedate>')
+    if overview:
+        lines.append(f'  <plot>{overview}</plot>')
+        lines.append(f'  <outline>{overview}</outline>')
+    if runtime:
+        lines.append(f'  <runtime>{runtime}</runtime>')
+    if rating:
+        lines.append(f'  <rating>{rating:.1f}</rating>')
+    if genres:
+        lines.append('  <genres>')
+        for g in genres:
+            lines.append(f'    <genre>{escape(str(g))}</genre>')
+        lines.append('  </genres>')
+    if tmdb_id > 0:
+        lines.append(f'  <tmdbid>{tmdb_id}</tmdbid>')
+        lines.append(f'  <uniqueid type="tmdb" default="true">{tmdb_id}</uniqueid>')
+    else:
+        did = str(item.get('douban_id') or '').strip()
+        if did:
+            lines.append(f'  <uniqueid type="douban" default="true">{escape(did)}</uniqueid>')
+    lines.append('  <tag>待订阅</tag>')
+    lines.append('</tvshow>')
     return '\n'.join(lines) + '\n'
 
 
@@ -592,18 +724,31 @@ def _download_image(url: str, dest: str) -> bool:
         return False
     if os.path.exists(dest) and os.path.getsize(dest) > 1000:
         return False
-    try:
-        resp = _SESSION.get(url, timeout=20)
-        if resp.status_code != 200 or len(resp.content) < 500:
-            return False
-        tmp = dest + '.tmp'
-        with open(tmp, 'wb') as f:
-            f.write(resp.content)
-        os.replace(tmp, dest)
-        return True
-    except Exception as e:
-        logger.warning(f'[订阅发现库] 下载图片失败 {url}: {e}')
-        return False
+    headers = {
+        'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                       '(KHTML, like Gecko) Chrome/126.0 Safari/537.36'),
+    }
+    if '.douban' in url:
+        headers['Referer'] = 'https://movie.douban.com/'
+    last_err = None
+    for trust_env in (True, False):
+        try:
+            s = requests.Session()
+            s.trust_env = trust_env
+            resp = s.get(url, headers=headers, timeout=20)
+            s.close()
+            if resp.status_code != 200 or len(resp.content) < 500:
+                last_err = f'status={resp.status_code}'
+                continue
+            tmp = dest + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(resp.content)
+            os.replace(tmp, dest)
+            return True
+        except Exception as e:
+            last_err = e
+    logger.warning(f'[订阅发现库] 下载图片失败 {url}: {last_err}')
+    return False
 
 
 def _placeholder_target(cfg: Dict[str, Any]) -> str:
@@ -613,15 +758,7 @@ def _placeholder_target(cfg: Dict[str, Any]) -> str:
     return 'http://127.0.0.1:3698/static/placeholder/coming_soon.mp4'
 
 
-def _write_placeholder(base_dir: str, item: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[str, bool]:
-    """写入单个影片占位目录，返回 (folder_name, changed)"""
-    folder_name = _folder_base_name(item)
-    folder = os.path.join(base_dir, folder_name)
-    os.makedirs(folder, exist_ok=True)
-    changed = False
-    nfo_path = os.path.join(folder, f'{folder_name}.nfo')
-    # Emby 扫描后会把整理过的元数据回写到本地 NFO，因此只要已有同一 tmdbid 的 NFO
-    # 就不重复覆盖，避免每次同步都与 Emby 相互改写并反复触发媒体库刷新
+def _existing_nfo_should_keep(nfo_path: str, item: Dict[str, Any]) -> bool:
     existing_nfo = ''
     if os.path.exists(nfo_path):
         try:
@@ -629,12 +766,43 @@ def _write_placeholder(base_dir: str, item: Dict[str, Any], cfg: Dict[str, Any])
                 existing_nfo = f.read()
         except Exception:
             existing_nfo = ''
-    if not (existing_nfo and f"tmdbid>{item['tmdb_id']}<" in existing_nfo):
-        if _write_if_changed(nfo_path, _build_nfo(item)):
+    if not existing_nfo:
+        return False
+    tid = int(item.get('tmdb_id') or 0)
+    if tid > 0:
+        return f'tmdbid>{tid}<' in existing_nfo
+    # 未映射 TMDB 的条目使用稳定目录，已有 NFO 即保留，避免与 Emby 回写互相覆盖
+    return True
+
+
+def _write_placeholder(base_dir: str, item: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[str, bool]:
+    """写入单个电影/电视剧占位目录，返回 (folder_name, changed)"""
+    folder_name = _folder_base_name(item)
+    folder = os.path.join(base_dir, folder_name)
+    os.makedirs(folder, exist_ok=True)
+    changed = False
+    is_tv = _item_media_type(item) == 'tv'
+    if is_tv:
+        nfo_path = os.path.join(folder, 'tvshow.nfo')
+        if not _existing_nfo_should_keep(nfo_path, item):
+            if _write_if_changed(nfo_path, _build_tvshow_nfo(item)):
+                changed = True
+        season_dir = os.path.join(folder, 'Season 1')
+        os.makedirs(season_dir, exist_ok=True)
+        ep_title = _safe_filename(item.get('title') or item.get('original_title') or '') or folder_name
+        strm_path = os.path.join(season_dir, f'{ep_title} S01E01.strm')
+        if _write_if_changed(strm_path, _placeholder_target(cfg) + '\n'):
             changed = True
-    strm_path = os.path.join(folder, f'{folder_name}.strm')
-    if _write_if_changed(strm_path, _placeholder_target(cfg) + '\n'):
-        changed = True
+    else:
+        nfo_path = os.path.join(folder, f'{folder_name}.nfo')
+        # Emby 扫描后会把整理过的元数据回写到本地 NFO，因此只要已有同一 tmdbid 的 NFO
+        # 就不重复覆盖，避免每次同步都与 Emby 相互改写并反复触发媒体库刷新
+        if not _existing_nfo_should_keep(nfo_path, item):
+            if _write_if_changed(nfo_path, _build_nfo(item)):
+                changed = True
+        strm_path = os.path.join(folder, f'{folder_name}.strm')
+        if _write_if_changed(strm_path, _placeholder_target(cfg) + '\n'):
+            changed = True
     poster_path = item.get('poster_path') or ''
     if poster_path:
         url = poster_path if str(poster_path).startswith('http') else f'{TMDB_IMAGE_BASE}/w500{poster_path}'
@@ -664,14 +832,24 @@ def _remove_placeholder(base_dir: str, folder_name: str) -> bool:
 # ==================== 1. 占位发现库同步 ====================
 
 def _resolve_real_library_ids(cfg: Dict[str, Any], base_url: str, api_key: str,
-                              discover_lib_id: str) -> Tuple[List[str], Optional[str]]:
+                              discover_lib_id: str,
+                              tv_discover_lib_id: str = '') -> Tuple[List[str], Optional[str]]:
+    excluded = {x for x in (str(discover_lib_id or '').strip(), str(tv_discover_lib_id or '').strip()) if x}
     configured = [str(x) for x in (cfg.get('real_library_ids') or []) if str(x).strip()]
     if configured:
-        return [x for x in configured if x != discover_lib_id], None
+        return [x for x in configured if x not in excluded], None
     libs, err = emby.get_libraries(base_url, api_key)
     if err:
         return [], err
-    return [l['id'] for l in libs if l.get('id') and l.get('id') != discover_lib_id], None
+    return [l['id'] for l in libs if l.get('id') and l.get('id') not in excluded], None
+
+
+def _discover_dirs(cfg: Dict[str, Any], tv_create: bool = False) -> Tuple[str, str, str, Optional[str]]:
+    """返回 (电影占位目录, 电视剧占位目录, 电视剧占位库ID, err)"""
+    movie_dir = str(cfg.get('library_dir') or os.path.join(DATA_DIR, 'discover_library')).strip()
+    tv_dir = str(cfg.get('discover_tv_library_dir') or os.path.join(DATA_DIR, 'discover_tv_library')).strip()
+    tv_lib_id, err = emby.resolve_discover_tv_library_id(cfg, create=tv_create)
+    return movie_dir, tv_dir, tv_lib_id or '', err
 
 
 def _sync_discovery_impl() -> Dict[str, Any]:
@@ -689,7 +867,11 @@ def _sync_discovery_impl() -> Dict[str, Any]:
     if err or not discover_lib_id:
         raise RuntimeError(err or '未找到「待订阅」媒体库')
 
-    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id)
+    movie_dir, tv_dir, tv_lib_id, tv_err = _discover_dirs(cfg, tv_create=True)
+    os.makedirs(movie_dir, exist_ok=True)
+    os.makedirs(tv_dir, exist_ok=True)
+
+    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id, tv_lib_id)
     if err:
         raise RuntimeError(f'获取 Emby 媒体库失败: {err}')
 
@@ -699,27 +881,28 @@ def _sync_discovery_impl() -> Dict[str, Any]:
         if err:
             raise RuntimeError(f'读取 Emby 真实媒体库失败: {err}')
     real_tmdb = set()
-    real_title_years: Dict[str, set] = {}
+    real_title_years: Dict[Tuple[str, str], set] = {}
     for it in real_items:
         tid = str(it.get('tmdb_id') or '').strip()
         if tid.isdigit():
             real_tmdb.add(int(tid))
         nt = _norm_text(str(it.get('title') or ''))
         if nt:
+            mt = 'tv' if it.get('media_type') == 'tv' else 'movie'
             try:
                 y = int(it.get('year') or 0)
             except (TypeError, ValueError):
                 y = 0
-            real_title_years.setdefault(nt, set()).add(y)
+            real_title_years.setdefault((mt, nt), set()).add(y)
 
-    def _is_real_owned(tid: Any, title: Any, year: Any) -> bool:
+    def _is_real_owned(tid: Any, title: Any, year: Any, media_type: str = 'movie') -> bool:
         try:
-            if tid and int(tid) in real_tmdb:
+            if tid and int(tid) > 0 and int(tid) in real_tmdb:
                 return True
         except (TypeError, ValueError):
             pass
         nt = _norm_text(str(title or ''))
-        years = real_title_years.get(nt)
+        years = real_title_years.get((media_type, nt))
         if not years:
             return False
         yr = str(year or '').strip()
@@ -728,9 +911,15 @@ def _sync_discovery_impl() -> Dict[str, Any]:
         return True
 
     candidates = _fetch_candidates(cfg)
-    candidate_ids = {it['tmdb_id'] for it in candidates}
+    tv_candidates = [it for it in candidates if _item_media_type(it) == 'tv']
+    if tv_candidates and (tv_err or not tv_lib_id):
+        raise RuntimeError(tv_err or '未找到或创建「待订阅剧集」电视剧占位库失败')
+    if tv_err:
+        logger.warning(f'[订阅发现库] 电视剧占位库未就绪（当前无电视剧候选）: {tv_err}')
+
     filtered = [it for it in candidates
-                if not _is_real_owned(it.get('tmdb_id'), it.get('title'), it.get('year'))]
+                if not _is_real_owned(it.get('tmdb_id'), it.get('title'), it.get('year'),
+                                      _item_media_type(it))]
 
     now = _now_str()
     changed = False
@@ -744,12 +933,17 @@ def _sync_discovery_impl() -> Dict[str, Any]:
         active_subs = {int(r['tmdb_id']): r['status'] for r in subs_rows}
 
         for it in filtered:
-            tid = it['tmdb_id']
+            tid = int(it['tmdb_id'])
+            mt = _item_media_type(it)
+            it['media_type'] = mt
+            target_dir = tv_dir if mt == 'tv' else movie_dir
             old = existing.get(tid)
-            new_folder, one_changed = _write_placeholder(library_dir, it, cfg)
+            new_folder, one_changed = _write_placeholder(target_dir, it, cfg)
             old_folder = (old or {}).get('folder_name') or ''
-            if old_folder and old_folder != new_folder:
-                if _remove_placeholder(library_dir, old_folder):
+            old_mt = (old or {}).get('media_type') or 'movie'
+            if old_folder and (old_folder != new_folder or old_mt != mt):
+                old_dir = tv_dir if old_mt == 'tv' else movie_dir
+                if _remove_placeholder(old_dir, old_folder):
                     one_changed = True
             sub_status = active_subs.get(tid)
             if sub_status == 'completed':
@@ -761,9 +955,10 @@ def _sync_discovery_impl() -> Dict[str, Any]:
             if old is None:
                 conn.execute(
                     'INSERT INTO discovery_items(tmdb_id, title, original_title, year, release_date, '
-                    'folder_name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'folder_name, status, created_at, updated_at, media_type) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (tid, it.get('title') or '', it.get('original_title') or '', it.get('year') or '',
-                     it.get('release_date') or '', new_folder, item_status, now, now),
+                     it.get('release_date') or '', new_folder, item_status, now, now, mt),
                 )
                 added += 1
                 if one_changed:
@@ -774,23 +969,25 @@ def _sync_discovery_impl() -> Dict[str, Any]:
                         old.get('year') != (it.get('year') or '') or
                         old.get('release_date') != (it.get('release_date') or '') or
                         old.get('folder_name') != new_folder or
-                        old.get('status') != item_status):
+                        old.get('status') != item_status or
+                        old_mt != mt):
                     updated += 1
                 conn.execute(
                     'UPDATE discovery_items SET title=?, original_title=?, year=?, release_date=?, '
-                    'folder_name=?, status=?, updated_at=? WHERE tmdb_id=?',
+                    'folder_name=?, status=?, media_type=?, updated_at=? WHERE tmdb_id=?',
                     (it.get('title') or '', it.get('original_title') or '', it.get('year') or '',
-                     it.get('release_date') or '', new_folder, item_status, now, tid),
+                     it.get('release_date') or '', new_folder, item_status, mt, now, tid),
                 )
                 if one_changed:
                     changed = True
 
         # 清理：已进入真实库、已完成、或已不在候选列表且无进行中订阅的占位条目
-        keep_ids = {it['tmdb_id'] for it in filtered}
+        keep_ids = {int(it['tmdb_id']) for it in filtered}
         for tid, old in existing.items():
             if tid in keep_ids:
                 continue
-            in_real = _is_real_owned(tid, old.get('title'), old.get('year'))
+            old_mt = old.get('media_type') or 'movie'
+            in_real = _is_real_owned(tid, old.get('title'), old.get('year'), old_mt)
             sub_status = active_subs.get(tid)
             keep_for_sub = (not in_real) and sub_status in ('pending', 'waiting_release', 'transferred')
             if keep_for_sub:
@@ -800,7 +997,8 @@ def _sync_discovery_impl() -> Dict[str, Any]:
                                  (desired, now, tid))
                     updated += 1
                 continue
-            if _remove_placeholder(library_dir, old.get('folder_name') or ''):
+            old_dir = tv_dir if old_mt == 'tv' else movie_dir
+            if _remove_placeholder(old_dir, old.get('folder_name') or ''):
                 changed = True
             conn.execute('DELETE FROM discovery_items WHERE tmdb_id=?', (tid,))
             removed += 1
@@ -813,9 +1011,12 @@ def _sync_discovery_impl() -> Dict[str, Any]:
     else:
         refresh_msg = '占位文件无变化，未触发 Emby 刷新'
 
+    movie_count = sum(1 for it in filtered if _item_media_type(it) == 'movie')
+    tv_count = len(filtered) - movie_count
     summary = (
         f'占位库同步完成：新增{added}，更新{updated}，移除{removed}，'
-        f'当前候选{len(filtered)}（真实库已排除{len(candidates) - len(filtered)}）'
+        f'当前候选{len(filtered)}（电影{movie_count}，电视剧{tv_count}，'
+        f'真实库已排除{len(candidates) - len(filtered)}）'
     )
     logger.info(f'[订阅发现库] {summary}；{refresh_msg}')
     return {
@@ -825,6 +1026,8 @@ def _sync_discovery_impl() -> Dict[str, Any]:
         'updated': updated,
         'removed': removed,
         'candidates': len(filtered),
+        'movie_candidates': movie_count,
+        'tv_candidates': tv_count,
         'excluded_real': len(candidates) - len(filtered),
         'refresh': refresh_msg,
     }
@@ -847,6 +1050,36 @@ def _initial_schedule(release_date: str, grace_days: int) -> Tuple[str, str]:
     return 'pending', _fmt(now)
 
 
+def _find_disc_row_by_title_year(disc_rows: Dict[int, Dict[str, Any]], media_type: str,
+                                 title: str, year: str) -> Optional[Dict[str, Any]]:
+    nt = _norm_text(str(title or ''))
+    if not nt:
+        return None
+    matches = []
+    for d in disc_rows.values():
+        if (_item_media_type(d) != media_type):
+            continue
+        if _norm_text(str(d.get('title') or '')) == nt or (
+                d.get('original_title') and _norm_text(str(d.get('original_title'))) == nt):
+            matches.append(d)
+    if not matches:
+        return None
+    yr = str(year or '').strip()[:4]
+    if yr.isdigit():
+        y = int(yr)
+        exact = [d for d in matches if str(d.get('year') or '').strip()[:4] == yr]
+        if exact:
+            return exact[0]
+        near = [d for d in matches
+                if str(d.get('year') or '').strip()[:4].isdigit()
+                and abs(int(str(d.get('year')).strip()[:4]) - y) <= 1]
+        if near:
+            return near[0]
+        no_year = [d for d in matches if not str(d.get('year') or '').strip()]
+        return no_year[0] if no_year else None
+    return matches[0] if len(matches) == 1 else None
+
+
 def _sync_favorites_impl() -> Dict[str, Any]:
     cfg = emby.get_config()
     base_url = (cfg.get('base_url') or '').strip()
@@ -856,6 +1089,9 @@ def _sync_favorites_impl() -> Dict[str, Any]:
     discover_lib_id, err = emby.resolve_discover_library_id(cfg)
     if err or not discover_lib_id:
         raise RuntimeError(err or '未找到「待订阅」媒体库')
+    _, _, tv_lib_id, tv_err = _discover_dirs(cfg, tv_create=False)
+    if tv_err:
+        logger.info(f'[订阅收藏] 未找到电视剧占位库，仅同步电影占位库: {tv_err}')
 
     users, err = emby.get_users(base_url, api_key)
     if err:
@@ -866,27 +1102,27 @@ def _sync_favorites_impl() -> Dict[str, Any]:
     if not users:
         raise RuntimeError('没有可同步的 Emby 用户')
 
-    fav_owner: Dict[int, str] = {}
-    fav_items: Dict[int, Dict[str, Any]] = {}
-    ok_users = 0
+    libs: List[Tuple[str, str]] = [(discover_lib_id, 'movie')]
+    if tv_lib_id:
+        libs.append((tv_lib_id, 'tv'))
+
+    raw_favs: List[Tuple[str, str, Dict[str, Any]]] = []
+    ok_users_set = set()
     last_err = None
     for u in users:
         uid = u.get('id') or ''
         if not uid:
             continue
-        favs, ferr = emby.get_favorites_in_library(uid, discover_lib_id, base_url, api_key)
-        if ferr:
-            last_err = ferr
-            logger.warning(f'[订阅收藏] 读取用户 {u.get("name")}({uid}) 收藏失败: {ferr}')
-            continue
-        ok_users += 1
-        for it in favs:
-            tid = str(it.get('tmdb_id') or '').strip()
-            if not tid.isdigit():
+        for lib_id, lib_mt in libs:
+            favs, ferr = emby.get_favorites_in_library(uid, lib_id, base_url, api_key)
+            if ferr:
+                last_err = ferr
+                logger.warning(f'[订阅收藏] 读取用户 {u.get("name")}({uid}) 媒体库 {lib_id} 收藏失败: {ferr}')
                 continue
-            tid_int = int(tid)
-            fav_owner.setdefault(tid_int, uid)
-            fav_items.setdefault(tid_int, it)
+            ok_users_set.add(uid)
+            for it in favs:
+                raw_favs.append((uid, lib_mt, it))
+    ok_users = len(ok_users_set)
     if ok_users == 0:
         raise RuntimeError(f'读取 Emby 收藏失败: {last_err or "未知错误"}')
 
@@ -898,11 +1134,30 @@ def _sync_favorites_impl() -> Dict[str, Any]:
         active_rows = {int(r['tmdb_id']): dict(r)
                        for r in conn.execute("SELECT * FROM subscriptions WHERE status != 'cancelled'")}
 
+        fav_owner: Dict[int, str] = {}
+        fav_items: Dict[int, Dict[str, Any]] = {}
+        for uid, lib_mt, it in raw_favs:
+            tid_str = str(it.get('tmdb_id') or '').strip()
+            tid_int = None
+            if tid_str.lstrip('-').isdigit():
+                cand = int(tid_str)
+                if cand in disc_rows:
+                    tid_int = cand
+            if tid_int is None:
+                mt = 'tv' if it.get('media_type') == 'tv' else lib_mt
+                disc = _find_disc_row_by_title_year(disc_rows, mt, str(it.get('title') or ''),
+                                                    str(it.get('year') or ''))
+                if disc is not None:
+                    tid_int = int(disc['tmdb_id'])
+            if tid_int is None:
+                logger.debug(f'[订阅收藏] 收藏条目「{it.get("title")}」({it.get("year")}) 不在发现库记录中，跳过')
+                continue
+            fav_owner.setdefault(tid_int, uid)
+            fav_items.setdefault(tid_int, it)
+
         for tid, uid in fav_owner.items():
             disc = disc_rows.get(tid)
             if disc is None:
-                # 占位库中存在但不在 discovery_items（例如上次同步被删）时跳过，避免误订阅
-                logger.debug(f'[订阅收藏] 收藏条目 tmdb_id={tid} 不在发现库记录中，跳过')
                 continue
             existing = active_rows.get(tid)
             if existing:
@@ -916,20 +1171,21 @@ def _sync_favorites_impl() -> Dict[str, Any]:
             original_title = disc.get('original_title') or ''
             year = disc.get('year') or item.get('year') or ''
             release_date = disc.get('release_date') or ''
+            media_type = _item_media_type(disc)
             status, next_run = _initial_schedule(release_date, grace_days)
             cur = conn.execute(
                 'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
-                'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+                'source, emby_user_id, attempts, next_run_at, created_at, updated_at, media_type) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
                 (tid, title, original_title, year, release_date, status, 'emby_favorite', uid,
-                 next_run, _fmt(now), _fmt(now)),
+                 next_run, _fmt(now), _fmt(now), media_type),
             )
             sub_id = int(cur.lastrowid)
             tip = '待上映，上映宽限期后自动搜索' if status == 'waiting_release' else '等待搜索'
             _add_event(conn, sub_id, tid, 'created', f'用户收藏「{title}」({year})，创建订阅（{tip}）')
             conn.execute('UPDATE discovery_items SET status=?, updated_at=? WHERE tmdb_id=?',
                          ('subscribed', _fmt(now), tid))
-            active_rows[tid] = {'id': sub_id, 'tmdb_id': tid, 'status': status}
+            active_rows[tid] = {'id': sub_id, 'tmdb_id': tid, 'status': status, 'source': 'emby_favorite'}
             created += 1
 
         # 取消收藏：仅取消尚未转存的订阅，已转存/已完成不受影响
@@ -1336,11 +1592,13 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
     discover_lib_id, err = emby.resolve_discover_library_id(cfg)
     if err or not discover_lib_id:
         raise RuntimeError(err or '未找到「待订阅」媒体库')
-    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id)
+    movie_dir, tv_dir, tv_lib_id, _tv_err = _discover_dirs(cfg, tv_create=False)
+    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id, tv_lib_id)
     if err:
         raise RuntimeError(f'获取 Emby 媒体库失败: {err}')
 
     real_tmdb = set()
+    real_title_years: Dict[Tuple[str, str], set] = {}
     real_check_err = None
     if real_lib_ids:
         real_items, real_check_err = emby.get_library_items(base_url, api_key, real_lib_ids)
@@ -1351,6 +1609,27 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 tid = str(it.get('tmdb_id') or '').strip()
                 if tid.isdigit():
                     real_tmdb.add(int(tid))
+                nt = _norm_text(str(it.get('title') or ''))
+                if nt:
+                    mt = 'tv' if it.get('media_type') == 'tv' else 'movie'
+                    try:
+                        y = int(it.get('year') or 0)
+                    except (TypeError, ValueError):
+                        y = 0
+                    real_title_years.setdefault((mt, nt), set()).add(y)
+
+    def _real_owned_by_title(media_type: str, title: str, year: str) -> bool:
+        nt = _norm_text(str(title or ''))
+        if not nt:
+            return False
+        years = real_title_years.get((media_type, nt))
+        if not years:
+            return False
+        yr = str(year or '').strip()[:4]
+        if yr.isdigit():
+            y = int(yr)
+            return any(yy == 0 or abs(yy - y) <= 1 for yy in years)
+        return True
 
     now = _now()
     now_str = _fmt(now)
@@ -1364,13 +1643,18 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
 
     with _db() as conn:
         # 1) 入库检测：真实媒体库出现即完成，并移除占位
-        if not real_check_err and real_tmdb:
+        if not real_check_err and (real_tmdb or real_title_years):
             rows = conn.execute(
                 "SELECT * FROM subscriptions WHERE status IN ('pending', 'waiting_release', 'transferred')"
             ).fetchall()
             for row in rows:
                 tid = int(row['tmdb_id'])
-                if tid not in real_tmdb:
+                media_type = _item_media_type({'media_type': row['media_type']})
+                matched = (tid > 0 and tid in real_tmdb)
+                if not matched:
+                    matched = _real_owned_by_title(media_type, str(row['title'] or ''),
+                                                   str(row['year'] or ''))
+                if not matched:
                     continue
                 conn.execute(
                     "UPDATE subscriptions SET status='completed', completed_at=?, updated_at=?, last_error='' "
@@ -1379,9 +1663,13 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 )
                 _add_event(conn, row['id'], tid, 'completed',
                            f'「{row["title"]}」已出现在 Emby 真实媒体库，订阅完成')
-                disc = conn.execute('SELECT folder_name FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
+                disc = conn.execute(
+                    'SELECT folder_name, media_type FROM discovery_items WHERE tmdb_id=?', (tid,)
+                ).fetchone()
                 if disc:
-                    if _remove_placeholder(str(cfg.get('library_dir') or ''), disc['folder_name'] or ''):
+                    disc_mt = disc['media_type'] or media_type
+                    target_dir = tv_dir if disc_mt == 'tv' else movie_dir
+                    if _remove_placeholder(target_dir, disc['folder_name'] or ''):
                         removed_placeholders = True
                     conn.execute('DELETE FROM discovery_items WHERE tmdb_id=?', (tid,))
                 completed += 1
@@ -1564,7 +1852,10 @@ def process_pending(force: bool = False) -> Dict[str, Any]:
 
 def _get_real_tmdb_ids(cfg: Dict[str, Any], base_url: str, api_key: str,
                        discover_lib_id: str) -> Tuple[Optional[set], Optional[str]]:
-    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id)
+    tv_lib_id, _ = emby.resolve_discover_tv_library_id(
+        cfg, base_url=base_url, api_key=api_key, create=False,
+    )
+    real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id, tv_lib_id)
     if err:
         return None, err
     if not real_lib_ids:
@@ -1702,10 +1993,10 @@ def add_manual_movie(tmdb_id: int, subscribe: bool = False) -> Dict[str, Any]:
             status, next_run = _initial_schedule(release_date, grace_days)
             cur = conn.execute(
                 'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
-                'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+                'source, emby_user_id, attempts, next_run_at, created_at, updated_at, media_type) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
                 (tid, item['title'], item['original_title'], item['year'], release_date, status,
-                 'manual', '', next_run, now_str, now_str),
+                 'manual', '', next_run, now_str, now_str, 'movie'),
             )
             sub_id = int(cur.lastrowid)
             _add_event(conn, sub_id, tid, 'created',
@@ -1716,16 +2007,17 @@ def add_manual_movie(tmdb_id: int, subscribe: bool = False) -> Dict[str, Any]:
         if existing is None:
             conn.execute(
                 'INSERT INTO discovery_items(tmdb_id, title, original_title, year, release_date, '
-                'folder_name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'folder_name, status, created_at, updated_at, media_type) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (tid, item['title'], item['original_title'], item['year'], release_date,
-                 folder_name, disc_status, now_str, now_str),
+                 folder_name, disc_status, now_str, now_str, 'movie'),
             )
         else:
             conn.execute(
                 'UPDATE discovery_items SET title=?, original_title=?, year=?, release_date=?, '
-                'folder_name=?, status=?, updated_at=? WHERE tmdb_id=?',
+                'folder_name=?, status=?, media_type=?, updated_at=? WHERE tmdb_id=?',
                 (item['title'], item['original_title'], item['year'], release_date,
-                 folder_name, disc_status, now_str, tid),
+                 folder_name, disc_status, 'movie', now_str, tid),
             )
 
     ok, refresh_msg = emby.refresh_library(base_url, api_key)
@@ -1872,7 +2164,10 @@ def _get_catalog_real_library_info(force: bool = False) -> Tuple[set, Dict[str, 
         discover_lib_id, err = emby.resolve_discover_library_id(cfg)
         if err or not discover_lib_id:
             return set(), {}
-        real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id)
+        tv_lib_id, _ = emby.resolve_discover_tv_library_id(
+            cfg, base_url=base_url, api_key=api_key, create=False,
+        )
+        real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id, tv_lib_id)
         if err:
             logger.warning(f'[海报墙分类] 获取 Emby 真实媒体库列表失败: {err}')
             return set(), {}
@@ -1883,18 +2178,19 @@ def _get_catalog_real_library_info(force: bool = False) -> Tuple[set, Dict[str, 
                 logger.warning(f'[海报墙分类] 获取 Emby 真实媒体库条目失败: {err}')
                 return set(), {}
         ids = set()
-        title_years: Dict[str, set] = {}
+        title_years: Dict[Any, set] = {}
         for it in items:
             tid = str(it.get('tmdb_id') or '').strip()
             if tid.isdigit():
                 ids.add(int(tid))
             nt = _norm_text(str(it.get('title') or ''))
             if nt:
+                mt = 'tv' if it.get('media_type') == 'tv' else 'movie'
                 try:
                     y = int(it.get('year') or 0)
                 except (TypeError, ValueError):
                     y = 0
-                title_years.setdefault(nt, set()).add(y)
+                title_years.setdefault((mt, nt), set()).add(y)
         with _CATALOG_REAL_LIB_LOCK:
             _CATALOG_REAL_LIB_CACHE['ts'] = now_ts
             _CATALOG_REAL_LIB_CACHE['ids'] = set(ids)
@@ -1903,6 +2199,15 @@ def _get_catalog_real_library_info(force: bool = False) -> Tuple[set, Dict[str, 
     except Exception as e:
         logger.warning(f'[海报墙分类] 读取 Emby 真实媒体库异常: {e}')
         return set(), {}
+
+
+def _catalog_synthetic_tmdb_id(douban_id: str, title: str, year: str, media_type: str) -> int:
+    """豆瓣条目暂无 TMDB 映射时生成稳定的负数占位 ID，用于占位库/订阅流转"""
+    did = str(douban_id or '').strip()
+    if did.isdigit():
+        return -int(did)
+    digest = hashlib.md5(f'{media_type}:{title}:{year}'.encode('utf-8')).hexdigest()
+    return -(int(digest[:10], 16) % 900000000 + 100000000)
 
 
 def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dict[str, Any]:
@@ -1927,19 +2232,25 @@ def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dic
         vote = round(float(raw.get('vote_average') or 0), 1)
     except (TypeError, ValueError):
         vote = 0.0
-    key = f'tmdb:{tmdb_id}' if tmdb_id else (f'douban:{douban_id}' if douban_id else f'title:{media_type}:{title}:{year}')
+    resolved = tmdb_id > 0
+    if not resolved:
+        tmdb_id = _catalog_synthetic_tmdb_id(douban_id, title, year, media_type)
+    poster_original = str(raw.get('poster_path') or '').strip()
+    key = f'tmdb:{tmdb_id}' if resolved else (f'douban:{douban_id}' if douban_id else f'title:{media_type}:{title}:{year}')
     return {
         'key': key,
-        'tmdb_id': tmdb_id or None,
+        'tmdb_id': tmdb_id,
         'douban_id': douban_id,
         'media_type': media_type,
         'title': title,
         'original_title': en_title,
         'year': year,
         'vote_average': vote,
-        'poster_url': _catalog_poster_proxy_url(str(raw.get('poster_path') or '')),
+        'poster_url': _catalog_poster_proxy_url(poster_original),
+        'poster_original': poster_original,
         'detail_link': str(raw.get('detail_link') or ''),
-        'resolved': bool(tmdb_id),
+        'resolved': resolved,
+        'synthetic': not resolved,
         'in_library': False,
     }
 
@@ -1965,10 +2276,10 @@ def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional
             continue
         if not item.get('title'):
             continue
-        in_library = bool(item.get('tmdb_id') and int(item['tmdb_id']) in real_ids)
+        in_library = bool(item.get('tmdb_id') and int(item['tmdb_id']) > 0 and int(item['tmdb_id']) in real_ids)
         if not in_library:
             nt = _norm_text(str(item.get('title') or ''))
-            years = (real_title_years or {}).get(nt)
+            years = (real_title_years or {}).get((item.get('media_type'), nt))
             if years:
                 yr = str(item.get('year') or '').strip()
                 if yr.isdigit():
@@ -2148,8 +2459,122 @@ def resolve_catalog_item_tmdb(douban_id: str, title: str, year: str,
     return None
 
 
+def _ensure_catalog_placeholder(item: Dict[str, Any], subscribe: bool = True,
+                                source: str = 'wall', event_label: str = '海报墙') -> Dict[str, Any]:
+    """将可订阅条目（含未映射 TMDB 的 synthetic 条目）写入占位库并按需创建订阅"""
+    cfg = emby.get_config()
+    base_url = (cfg.get('base_url') or '').strip()
+    api_key = emby.get_api_key(cfg)
+    if not base_url or not api_key:
+        return {'success': False, 'message': '未配置 Emby 地址或 API Key'}
+    try:
+        tid = int(item.get('tmdb_id'))
+    except (TypeError, ValueError):
+        return {'success': False, 'message': '无效的条目 ID'}
+    media_type = _item_media_type(item)
+    item['media_type'] = media_type
+    title = str(item.get('title') or item.get('original_title') or '').strip()
+    if not title:
+        return {'success': False, 'message': '缺少片名'}
+    item['title'] = title
+
+    discover_lib_id, err = emby.resolve_discover_library_id(cfg)
+    if err or not discover_lib_id:
+        return {'success': False, 'message': err or '未找到「待订阅」媒体库'}
+    movie_dir, tv_dir, tv_lib_id, tv_err = _discover_dirs(cfg, tv_create=(media_type == 'tv'))
+    if media_type == 'tv':
+        if tv_err or not tv_lib_id:
+            return {'success': False, 'message': tv_err or '未找到或创建「待订阅剧集」媒体库'}
+        target_dir = tv_dir
+        other_dir = movie_dir
+    else:
+        target_dir = movie_dir
+        other_dir = tv_dir
+    if not target_dir:
+        return {'success': False, 'message': '未配置占位库目录'}
+    os.makedirs(target_dir, exist_ok=True)
+    os.makedirs(other_dir, exist_ok=True)
+
+    folder_name, file_changed = _write_placeholder(target_dir, item, cfg)
+    now = _now()
+    now_str = _fmt(now)
+    grace_days = int(cfg.get('release_grace_days') or 7)
+    release_date = str(item.get('release_date') or '')
+    created_sub = False
+    sub_id = 0
+    with _db() as conn:
+        existing = conn.execute('SELECT * FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
+        if existing and existing['folder_name'] and (
+                existing['folder_name'] != folder_name or _item_media_type(dict(existing)) != media_type):
+            old_mt = existing['media_type'] or 'movie'
+            old_dir = other_dir if old_mt != media_type else target_dir
+            if _remove_placeholder(old_dir, existing['folder_name'] or ''):
+                file_changed = True
+        active_sub = conn.execute(
+            "SELECT * FROM subscriptions WHERE tmdb_id=? AND status != 'cancelled' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if subscribe and active_sub is None:
+            status, next_run = _initial_schedule(release_date, grace_days)
+            cur = conn.execute(
+                'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
+                'source, emby_user_id, attempts, next_run_at, created_at, updated_at, media_type) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
+                (tid, title, item.get('original_title') or '', item.get('year') or '', release_date,
+                 status, source, '', next_run, now_str, now_str, media_type),
+            )
+            sub_id = int(cur.lastrowid)
+            _add_event(conn, sub_id, tid, 'created',
+                       f'{event_label}订阅「{title}」({item.get("year") or ""})')
+            active_sub = {'status': status}
+            created_sub = True
+        disc_status = 'subscribed' if active_sub is not None else 'active'
+        if existing is None:
+            conn.execute(
+                'INSERT INTO discovery_items(tmdb_id, title, original_title, year, release_date, '
+                'folder_name, status, created_at, updated_at, media_type) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (tid, title, item.get('original_title') or '', item.get('year') or '', release_date,
+                 folder_name, disc_status, now_str, now_str, media_type),
+            )
+        else:
+            conn.execute(
+                'UPDATE discovery_items SET title=?, original_title=?, year=?, release_date=?, '
+                'folder_name=?, status=?, media_type=?, updated_at=? WHERE tmdb_id=?',
+                (title, item.get('original_title') or '', item.get('year') or '', release_date,
+                 folder_name, disc_status, media_type, now_str, tid),
+            )
+
+    refresh_msg = ''
+    if file_changed:
+        ok, refresh_msg = emby.refresh_library(base_url, api_key)
+        if not ok:
+            logger.warning(f'[海报墙分类] 触发 Emby 刷新失败: {refresh_msg}')
+    if created_sub:
+        _trigger_async('process', force=False)
+    if created_sub:
+        tip = f'已创建{"电视剧" if media_type == "tv" else "电影"}订阅并加入占位库，正在后台搜索资源'
+    elif subscribe:
+        tip = f'该{"电视剧" if media_type == "tv" else "电影"}已在订阅中，占位条目已确保生成'
+    else:
+        tip = f'已加入 Emby 占位库（{"待订阅剧集" if media_type == "tv" else "待订阅"}）'
+    logger.info(f'[海报墙分类] 订阅/加入占位 tmdb_id={tid} type={media_type}「{title}」created={created_sub}')
+    return {
+        'success': True,
+        'message': tip,
+        'tmdb_id': tid,
+        'title': title,
+        'year': item.get('year') or '',
+        'media_type': media_type,
+        'folder_name': folder_name,
+        'subscription_id': sub_id,
+        'created_subscription': created_sub,
+        'emby_refresh': refresh_msg,
+    }
+
+
 def _subscribe_catalog_tv(tmdb_id: int) -> Dict[str, Any]:
-    """从海报墙订阅电视剧：创建订阅并由后台本地库匹配（不生成 Emby 占位条目）"""
+    """从海报墙订阅电视剧：生成电视剧占位条目并创建订阅"""
     try:
         tid = int(tmdb_id)
     except (TypeError, ValueError):
@@ -2163,68 +2588,85 @@ def _subscribe_catalog_tv(tmdb_id: int) -> Dict[str, Any]:
     title = str(detail.get('name') or detail.get('original_name') or '').strip()
     if not title:
         return {'success': False, 'message': 'TMDB 未返回电视剧标题'}
-    original_title = str(detail.get('original_name') or '').strip()
     release_date = str(detail.get('first_air_date') or '')
-    year = release_date[:4]
-    now = _now()
-    now_str = _fmt(now)
-    cfg = emby.get_config()
-    grace_days = int(cfg.get('release_grace_days') or 7)
-    created_sub = False
-    sub_id = 0
-    with _db() as conn:
-        active_sub = conn.execute(
-            "SELECT * FROM subscriptions WHERE tmdb_id=? AND status != 'cancelled' ORDER BY id DESC LIMIT 1",
-            (tid,),
-        ).fetchone()
-        if active_sub is None:
-            status, next_run = _initial_schedule(release_date, grace_days)
-            cur = conn.execute(
-                'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
-                'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
-                (tid, title, original_title, year, release_date, status,
-                 'manual', '', next_run, now_str, now_str),
-            )
-            sub_id = int(cur.lastrowid)
-            _add_event(conn, sub_id, tid, 'created',
-                       f'从海报墙添加电视剧订阅「{title}」({year})')
-            created_sub = True
-            active_sub = {'status': status}
-    if created_sub:
-        _trigger_async('process', force=False)
-        tip = '已创建电视剧订阅，正在后台搜索本地库资源'
-    else:
-        tip = f'该电视剧已存在订阅（状态：{active_sub["status"] if isinstance(active_sub, dict) else active_sub["status"]}）'
-    logger.info(f'[海报墙分类] 订阅电视剧 tmdb_id={tid}「{title}」created={created_sub}')
-    return {'success': True, 'message': tip, 'tmdb_id': tid, 'subscription_id': sub_id,
-            'created_subscription': created_sub}
+    runtimes = detail.get('episode_run_time') or []
+    item = {
+        'tmdb_id': tid,
+        'media_type': 'tv',
+        'synthetic': False,
+        'douban_id': '',
+        'title': title,
+        'original_title': str(detail.get('original_name') or '').strip(),
+        'year': release_date[:4],
+        'release_date': release_date,
+        'overview': str(detail.get('overview') or ''),
+        'poster_path': str(detail.get('poster_path') or ''),
+        'backdrop_path': str(detail.get('backdrop_path') or ''),
+        'vote_average': detail.get('vote_average') or 0,
+        'runtime': runtimes[0] if runtimes else 0,
+        'genres': [g.get('name') for g in (detail.get('genres') or []) if g.get('name')],
+        'imdb_id': str(((detail.get('external_ids') or {}).get('imdb_id')) or ''),
+        'tagline': str(detail.get('tagline') or ''),
+    }
+    return _ensure_catalog_placeholder(item, subscribe=True, source='manual', event_label='海报墙')
 
 
 def subscribe_catalog_item(tmdb_id=None, douban_id: str = '', title: str = '',
                            year: str = '', media_type: str = 'movie',
-                           en_title: str = '') -> Dict[str, Any]:
-    """从备份海报墙分类条目订阅：TMDB 条目直接订阅，豆瓣条目先映射 TMDB"""
+                           en_title: str = '', poster_url: str = '',
+                           poster_original: str = '') -> Dict[str, Any]:
+    """从海报墙分类条目订阅：TMDB 条目直接订阅，未映射豆瓣条目以合成占位条目订阅"""
     media_type = 'tv' if str(media_type or '').lower() == 'tv' else 'movie'
     try:
-        tid = int(tmdb_id) if tmdb_id else 0
+        raw_tid = int(tmdb_id) if tmdb_id else 0
     except (TypeError, ValueError):
-        tid = 0
+        raw_tid = 0
+    tid = raw_tid if raw_tid > 0 else 0
     if not tid:
         tid = resolve_catalog_item_tmdb(
             str(douban_id or '').strip(), str(title or '').strip(), str(year or '').strip(),
             media_type=media_type, en_title=str(en_title or '').strip(), enable_network=True,
         ) or 0
-    if not tid:
-        return {'success': False, 'message': '未能自动匹配到 TMDB 条目，请使用顶部搜索片名后订阅'}
-    if media_type == 'tv':
-        res = _subscribe_catalog_tv(tid)
-    else:
-        res = add_manual_movie(tid, subscribe=True)
-    if isinstance(res, dict):
-        res.setdefault('tmdb_id', tid)
-        res.setdefault('media_type', media_type)
-    return res
+    if tid > 0:
+        if media_type == 'tv':
+            res = _subscribe_catalog_tv(tid)
+        else:
+            res = add_manual_movie(tid, subscribe=True)
+        if isinstance(res, dict):
+            res.setdefault('tmdb_id', tid)
+            res.setdefault('media_type', media_type)
+        return res
+    # 未映射 TMDB：使用稳定的负数占位 ID 进入占位库并支持订阅
+    clean_title = str(title or en_title or '').strip()
+    if not clean_title:
+        return {'success': False, 'message': '缺少片名，无法创建占位条目'}
+    synth_tid = raw_tid if raw_tid < 0 else _catalog_synthetic_tmdb_id(
+        str(douban_id or '').strip(), clean_title, str(year or '').strip(), media_type,
+    )
+    poster = str(poster_original or '').strip()
+    if not poster:
+        pu = str(poster_url or '').strip()
+        if pu.startswith('http://') or pu.startswith('https://'):
+            poster = pu
+    item = {
+        'tmdb_id': synth_tid,
+        'media_type': media_type,
+        'synthetic': True,
+        'douban_id': str(douban_id or '').strip(),
+        'title': clean_title,
+        'original_title': str(en_title or '').strip(),
+        'year': str(year or '').strip()[:4],
+        'release_date': '',
+        'overview': '',
+        'poster_path': poster,
+        'backdrop_path': '',
+        'vote_average': 0,
+        'runtime': 0,
+        'genres': [],
+        'imdb_id': '',
+        'tagline': '',
+    }
+    return _ensure_catalog_placeholder(item, subscribe=True, source='wall', event_label='海报墙')
 
 
 # ==================== 手动操作与查询 ====================
@@ -2233,12 +2675,16 @@ def cancel_subscription(sub_id: int) -> Dict[str, Any]:
     now_str = _now_str()
     tid = 0
     title = ''
+    year = ''
+    media_type = 'movie'
     with _db() as conn:
         row = conn.execute('SELECT * FROM subscriptions WHERE id=?', (sub_id,)).fetchone()
         if not row:
             return {'success': False, 'message': '订阅不存在'}
         tid = int(row['tmdb_id'])
         title = str(row['title'] or '')
+        year = str(row['year'] or '')
+        media_type = _item_media_type({'media_type': row['media_type']})
         if row['status'] == 'cancelled':
             return {'success': True, 'message': '已删除订阅，恢复为未订阅状态'}
         if row['status'] not in ('pending', 'waiting_release', 'transferred'):
@@ -2255,24 +2701,33 @@ def cancel_subscription(sub_id: int) -> Dict[str, Any]:
         base_url = (cfg.get('base_url') or '').strip()
         api_key = emby.get_api_key(cfg)
         if base_url and api_key:
+            lib_ids = []
             lib_id, err = emby.resolve_discover_library_id(cfg)
             if not err and lib_id:
-                removed = emby.remove_favorite_by_tmdb(tid, lib_id, base_url, api_key)
-                if removed:
-                    logger.info(f'[订阅删除] 已取消 Emby 占位库收藏: {title} (tmdb={tid})')
+                lib_ids.append(lib_id)
+            tv_lib_id, _ = emby.resolve_discover_tv_library_id(
+                cfg, base_url=base_url, api_key=api_key, create=False,
+            )
+            if tv_lib_id and tv_lib_id not in lib_ids:
+                lib_ids.append(tv_lib_id)
+            removed_total = 0
+            for lid in lib_ids:
+                removed_total += emby.remove_favorite_by_tmdb(
+                    tid, lid, base_url, api_key, title=title, year=year,
+                )
+            if removed_total:
+                logger.info(f'[订阅删除] 已取消 Emby 占位库收藏: {title} (tmdb={tid}, type={media_type})')
     except Exception as e:
         logger.warning(f'[订阅删除] 取消 Emby 收藏失败（可能被收藏轮询重新订阅）: {e}')
     return {'success': True, 'message': '已删除订阅，恢复为未订阅状态'}
 
 
 def subscribe_discovery_item(tmdb_id: int) -> Dict[str, Any]:
-    """海报墙点击 ♥ 直接订阅占位发现库中的影片"""
+    """海报墙点击 ♥ 直接订阅占位发现库中的影片（支持 synthetic 负数占位 ID）"""
     try:
         tid = int(tmdb_id)
     except (TypeError, ValueError):
-        return {'success': False, 'message': '无效的 TMDB ID'}
-    if tid <= 0:
-        return {'success': False, 'message': '无效的 TMDB ID'}
+        return {'success': False, 'message': '无效的条目 ID'}
     cfg = emby.get_config()
     grace_days = int(cfg.get('release_grace_days') or 7)
     now_str = _now_str()
@@ -2281,7 +2736,7 @@ def subscribe_discovery_item(tmdb_id: int) -> Dict[str, Any]:
     with _db() as conn:
         disc = conn.execute('SELECT * FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
         if not disc:
-            return {'success': False, 'message': '该影片不在待订阅海报墙中'}
+            return {'success': False, 'message': '该条目不在待订阅海报墙中'}
         active = conn.execute(
             "SELECT * FROM subscriptions WHERE tmdb_id=? AND status != 'cancelled' ORDER BY id DESC LIMIT 1",
             (tid,),
@@ -2291,18 +2746,19 @@ def subscribe_discovery_item(tmdb_id: int) -> Dict[str, Any]:
                          (now_str, tid))
             return {
                 'success': True,
-                'message': '该影片已在订阅中',
+                'message': '该条目已在订阅中',
                 'subscription_id': int(active['id']),
                 'status': active['status'],
             }
         release_date = str(disc['release_date'] or '')
+        media_type = _item_media_type(dict(disc))
         status, next_run = _initial_schedule(release_date, grace_days)
         cur = conn.execute(
             'INSERT INTO subscriptions(tmdb_id, title, original_title, year, release_date, status, '
-            'source, emby_user_id, attempts, next_run_at, created_at, updated_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+            'source, emby_user_id, attempts, next_run_at, created_at, updated_at, media_type) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
             (tid, disc['title'] or '', disc['original_title'] or '', disc['year'] or '', release_date,
-             status, 'wall', '', next_run, now_str, now_str),
+             status, 'wall', '', next_run, now_str, now_str, media_type),
         )
         sub_id = int(cur.lastrowid)
         conn.execute("UPDATE discovery_items SET status='subscribed', updated_at=? WHERE tmdb_id=?",
@@ -2326,10 +2782,16 @@ def get_discovery_poster_path(tmdb_id: int) -> str:
     except (TypeError, ValueError):
         return ''
     with _db() as conn:
-        row = conn.execute('SELECT folder_name FROM discovery_items WHERE tmdb_id=?', (tid,)).fetchone()
+        row = conn.execute('SELECT folder_name, media_type FROM discovery_items WHERE tmdb_id=?',
+                           (tid,)).fetchone()
     if not row:
         return ''
-    library_dir = str(emby.get_config().get('library_dir') or '').strip()
+    cfg = emby.get_config()
+    if (row['media_type'] or 'movie') == 'tv':
+        library_dir = str(cfg.get('discover_tv_library_dir')
+                          or os.path.join(DATA_DIR, 'discover_tv_library')).strip()
+    else:
+        library_dir = str(cfg.get('library_dir') or '').strip()
     folder = os.path.basename(str(row['folder_name'] or '').strip())
     if not library_dir or not folder:
         return ''

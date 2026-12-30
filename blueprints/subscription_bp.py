@@ -126,6 +126,8 @@ def subscription_discovery_poster(tmdb_id):
         abort(404)
     path = subscription.get_discovery_poster_path(tid)
     if not path:
+        path = subscription.ensure_subscription_poster(tid)
+    if not path:
         abort(404)
     ext = os.path.splitext(path)[1].lower()
     mimetype = 'image/png' if ext == '.png' else 'image/jpeg'
@@ -587,6 +589,7 @@ def subscription_overview():
             'id': s.get('id'),
             'tmdb_id': s.get('tmdb_id'),
             'status': s.get('status'),
+            'poster_url': s.get('poster_url'),
         } for s in (data.get('subscriptions') or [])]
         guest_disc = []
         for d in (data.get('discovery_items') or []):

@@ -36,6 +36,7 @@ logger = logging.getLogger('subscription')
 DATA_DIR = os.environ.get('DATA_DIR', os.path.dirname(os.path.abspath(__file__)))
 DB_FILE = os.path.join(DATA_DIR, 'subscriptions.db')
 DETAIL_CACHE_FILE = os.path.join(DATA_DIR, 'discovery_detail_cache.json')
+COMPLETED_POSTER_DIR = os.path.join(DATA_DIR, 'completed_posters')
 
 BJ_TZ = ZoneInfo('Asia/Shanghai')
 TMDB_BASE_URL = 'https://api.themoviedb.org/3'
@@ -1691,6 +1692,7 @@ def _process_pending_impl(force: bool = False) -> Dict[str, Any]:
                 if disc:
                     disc_mt = disc['media_type'] or media_type
                     target_dir = tv_dir if disc_mt == 'tv' else movie_dir
+                    _save_completed_poster(target_dir, disc['folder_name'] or '', tid, disc_mt)
                     if _remove_placeholder(target_dir, disc['folder_name'] or ''):
                         removed_placeholders = True
                     conn.execute('DELETE FROM discovery_items WHERE tmdb_id=?', (tid,))
@@ -2797,8 +2799,81 @@ def subscribe_discovery_item(tmdb_id: int) -> Dict[str, Any]:
     return {'success': True, 'message': msg, 'subscription_id': sub_id, 'status': status}
 
 
+def _completed_poster_path(tid: int, media_type: Optional[str] = None) -> str:
+    mts = ['tv', 'movie'] if not media_type else [media_type]
+    for mt in mts:
+        path = os.path.join(COMPLETED_POSTER_DIR, f'{mt}_{int(tid)}.jpg')
+        if os.path.isfile(path) and os.path.getsize(path) > 500:
+            return path
+    return ''
+
+
+def _save_completed_poster(base_dir: str, folder_name: str, tid: int, media_type: str) -> str:
+    """完成入库移除占位目录前，把海报复制到持久化缓存，供已完成订阅卡片继续展示"""
+    folder = os.path.basename(str(folder_name or '').strip())
+    if not base_dir or not folder:
+        return ''
+    for name in ('poster.jpg', 'poster.jpeg', 'poster.png', 'folder.jpg', 'folder.png'):
+        src = os.path.join(base_dir, folder, name)
+        if os.path.isfile(src) and os.path.getsize(src) > 500:
+            try:
+                os.makedirs(COMPLETED_POSTER_DIR, exist_ok=True)
+                dest = os.path.join(COMPLETED_POSTER_DIR, f'{media_type}_{int(tid)}.jpg')
+                if not os.path.exists(dest):
+                    shutil.copy2(src, dest)
+                return dest
+            except Exception as e:
+                logger.warning(f'[订阅处理] 保存完成条目海报失败 tid={tid}: {e}')
+                return ''
+    return ''
+
+
+def ensure_subscription_poster(tmdb_id: int) -> str:
+    """已完成订阅占位条目已移除时，按 TMDB 详情补建持久化海报缓存"""
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return ''
+    exist = _completed_poster_path(tid)
+    if exist:
+        return exist
+    if tid <= 0:
+        return ''
+    media_type = 'movie'
+    try:
+        with _db() as conn:
+            row = conn.execute(
+                "SELECT media_type FROM subscriptions WHERE tmdb_id=? ORDER BY id DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if row and row['media_type']:
+                media_type = 'tv' if row['media_type'] == 'tv' else 'movie'
+            else:
+                drow = conn.execute(
+                    'SELECT media_type FROM discovery_items WHERE tmdb_id=?', (tid,)
+                ).fetchone()
+                if drow and drow['media_type']:
+                    media_type = 'tv' if drow['media_type'] == 'tv' else 'movie'
+    except Exception:
+        pass
+    with _DETAIL_CACHE_LOCK:
+        cache = _load_detail_cache()
+    detail = _fetch_detail(tid, cache, media_type)
+    poster_path = str((detail or {}).get('poster_path') or '').strip()
+    if not poster_path:
+        return ''
+    with _DETAIL_CACHE_LOCK:
+        _save_detail_cache(cache)
+    url = poster_path if poster_path.startswith('http') else f'{TMDB_IMAGE_BASE}/w500{poster_path}'
+    os.makedirs(COMPLETED_POSTER_DIR, exist_ok=True)
+    dest = os.path.join(COMPLETED_POSTER_DIR, f'{media_type}_{tid}.jpg')
+    if _download_image(url, dest):
+        return dest
+    return ''
+
+
 def get_discovery_poster_path(tmdb_id: int) -> str:
-    """获取占位发现条目本地海报文件路径，不存在返回空字符串"""
+    """获取占位发现条目本地海报文件路径，不存在返回空字符串（含已完成条目缓存回退）"""
     try:
         tid = int(tmdb_id)
     except (TypeError, ValueError):
@@ -2806,22 +2881,20 @@ def get_discovery_poster_path(tmdb_id: int) -> str:
     with _db() as conn:
         row = conn.execute('SELECT folder_name, media_type FROM discovery_items WHERE tmdb_id=?',
                            (tid,)).fetchone()
-    if not row:
-        return ''
-    cfg = emby.get_config()
-    if (row['media_type'] or 'movie') == 'tv':
-        library_dir = str(cfg.get('discover_tv_library_dir')
-                          or os.path.join(DATA_DIR, 'discover_tv_library')).strip()
-    else:
-        library_dir = str(cfg.get('library_dir') or '').strip()
-    folder = os.path.basename(str(row['folder_name'] or '').strip())
-    if not library_dir or not folder:
-        return ''
-    for name in ('poster.jpg', 'poster.jpeg', 'poster.png', 'folder.jpg', 'folder.png'):
-        path = os.path.join(library_dir, folder, name)
-        if os.path.isfile(path):
-            return path
-    return ''
+    if row:
+        cfg = emby.get_config()
+        if (row['media_type'] or 'movie') == 'tv':
+            library_dir = str(cfg.get('discover_tv_library_dir')
+                              or os.path.join(DATA_DIR, 'discover_tv_library')).strip()
+        else:
+            library_dir = str(cfg.get('library_dir') or '').strip()
+        folder = os.path.basename(str(row['folder_name'] or '').strip())
+        if library_dir and folder:
+            for name in ('poster.jpg', 'poster.jpeg', 'poster.png', 'folder.jpg', 'folder.png'):
+                path = os.path.join(library_dir, folder, name)
+                if os.path.isfile(path):
+                    return path
+    return _completed_poster_path(tid)
 
 
 def retry_subscription(sub_id: int) -> Dict[str, Any]:
@@ -2852,6 +2925,8 @@ def get_overview(limit: int = 200) -> Dict[str, Any]:
             'SELECT status, COUNT(*) AS c FROM subscriptions GROUP BY status')}
         disc_counts = {r['status']: r['c'] for r in conn.execute(
             'SELECT status, COUNT(*) AS c FROM discovery_items GROUP BY status')}
+    for s in subs:
+        s['poster_url'] = f"/subscriptions/discovery/poster/{s.get('tmdb_id')}"
     return {
         'subscriptions': subs,
         'discovery_items': disc,

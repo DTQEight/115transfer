@@ -86,7 +86,7 @@ _CATALOG_TMDB_TTL = 90 * 86400
 _CATALOG_TMDB_NEG_TTL = 86400
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_TMDB_LOCK = threading.Lock()
-_CATALOG_REAL_LIB_CACHE: Dict[str, Any] = {'ts': 0.0, 'ids': set()}
+_CATALOG_REAL_LIB_CACHE: Dict[str, Any] = {'ts': 0.0, 'ids': set(), 'title_years': {}}
 _CATALOG_REAL_LIB_TTL = 600
 _CATALOG_REAL_LIB_LOCK = threading.Lock()
 _SOURCE_ORDER = ['mp', 'bt0', 'local', 'remote']
@@ -1745,34 +1745,58 @@ def _catalog_poster_proxy_url(url: str) -> str:
     return '/poster?f=' + quote(u.lstrip('/'), safe='/')
 
 
-def _get_catalog_real_library_ids(force: bool = False) -> set:
-    """获取 Emby 真实媒体库的 TMDB ID 集合（海报墙分类标注入库状态，短时缓存）"""
+def _get_catalog_real_library_info(force: bool = False) -> Tuple[set, Dict[str, set]]:
+    """获取 Emby 真实媒体库的 TMDB ID 集合与「规范化片名 -> 年份集合」映射（短时缓存）
+
+    除 TMDB ID 精确匹配外，用于豆瓣等未映射 TMDB 的条目按片名+年份判断是否已入库。
+    """
     now_ts = time.time()
     if not force:
         with _CATALOG_REAL_LIB_LOCK:
             if now_ts - float(_CATALOG_REAL_LIB_CACHE['ts'] or 0) < _CATALOG_REAL_LIB_TTL:
-                return set(_CATALOG_REAL_LIB_CACHE['ids'])
+                return set(_CATALOG_REAL_LIB_CACHE['ids']), {
+                    k: set(v) for k, v in (_CATALOG_REAL_LIB_CACHE.get('title_years') or {}).items()
+                }
     try:
         cfg = emby.get_config()
         if not emby.is_configured(cfg):
-            return set()
+            return set(), {}
         base_url = str(cfg.get('base_url') or '').strip()
         api_key = emby.get_api_key(cfg)
         discover_lib_id, err = emby.resolve_discover_library_id(cfg)
         if err or not discover_lib_id:
-            return set()
-        ids, err = _get_real_tmdb_ids(cfg, base_url, api_key, discover_lib_id)
+            return set(), {}
+        real_lib_ids, err = _resolve_real_library_ids(cfg, base_url, api_key, discover_lib_id)
         if err:
-            logger.warning(f'[海报墙分类] 获取 Emby 真实媒体库失败: {err}')
-            return set()
-        ids = ids or set()
+            logger.warning(f'[海报墙分类] 获取 Emby 真实媒体库列表失败: {err}')
+            return set(), {}
+        items: List[Dict[str, Any]] = []
+        if real_lib_ids:
+            items, err = emby.get_library_items(base_url, api_key, real_lib_ids)
+            if err:
+                logger.warning(f'[海报墙分类] 获取 Emby 真实媒体库条目失败: {err}')
+                return set(), {}
+        ids = set()
+        title_years: Dict[str, set] = {}
+        for it in items:
+            tid = str(it.get('tmdb_id') or '').strip()
+            if tid.isdigit():
+                ids.add(int(tid))
+            nt = _norm_text(str(it.get('title') or ''))
+            if nt:
+                try:
+                    y = int(it.get('year') or 0)
+                except (TypeError, ValueError):
+                    y = 0
+                title_years.setdefault(nt, set()).add(y)
         with _CATALOG_REAL_LIB_LOCK:
             _CATALOG_REAL_LIB_CACHE['ts'] = now_ts
             _CATALOG_REAL_LIB_CACHE['ids'] = set(ids)
-        return ids
+            _CATALOG_REAL_LIB_CACHE['title_years'] = {k: set(v) for k, v in title_years.items()}
+        return ids, title_years
     except Exception as e:
         logger.warning(f'[海报墙分类] 读取 Emby 真实媒体库异常: {e}')
-        return set()
+        return set(), {}
 
 
 def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dict[str, Any]:
@@ -1815,12 +1839,17 @@ def _catalog_item_from_raw(raw: Dict[str, Any], tmdb_map: Dict[str, Any]) -> Dic
 
 
 def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional[Dict[str, Any]] = None,
-                             real_ids: Optional[set] = None) -> List[Dict[str, Any]]:
+                             real_ids: Optional[set] = None,
+                             real_title_years: Optional[Dict[str, set]] = None) -> List[Dict[str, Any]]:
     if tmdb_map is None:
         with _CATALOG_TMDB_LOCK:
             tmdb_map = _catalog_tmdb_map_read()
-    if real_ids is None:
-        real_ids = _get_catalog_real_library_ids()
+    if real_ids is None or real_title_years is None:
+        fetched_ids, fetched_titles = _get_catalog_real_library_info()
+        if real_ids is None:
+            real_ids = fetched_ids
+        if real_title_years is None:
+            real_title_years = fetched_titles
     out: List[Dict[str, Any]] = []
     seen = set()
     for raw in raw_items or []:
@@ -1830,8 +1859,18 @@ def _catalog_normalize_items(raw_items: List[Dict[str, Any]], tmdb_map: Optional
             continue
         if not item.get('title'):
             continue
-        if item.get('tmdb_id'):
-            item['in_library'] = int(item['tmdb_id']) in real_ids
+        in_library = bool(item.get('tmdb_id') and int(item['tmdb_id']) in real_ids)
+        if not in_library:
+            nt = _norm_text(str(item.get('title') or ''))
+            years = (real_title_years or {}).get(nt)
+            if years:
+                yr = str(item.get('year') or '').strip()
+                if yr.isdigit():
+                    y = int(yr)
+                    in_library = any(yy == 0 or abs(yy - y) <= 1 for yy in years)
+                else:
+                    in_library = True
+        item['in_library'] = in_library
         dedupe_key = (item.get('media_type'), item.get('tmdb_id') or item.get('douban_id') or item.get('title'))
         if dedupe_key in seen:
             continue
@@ -1857,11 +1896,11 @@ def get_catalog_overview() -> Dict[str, Any]:
                 raw_map[key] = []
     with _CATALOG_TMDB_LOCK:
         tmdb_map = _catalog_tmdb_map_read()
-    real_ids = _get_catalog_real_library_ids()
+    real_ids, real_title_years = _get_catalog_real_library_info()
     categories: List[Dict[str, Any]] = []
     for c in CATALOG_CATEGORIES:
         raw_items = raw_map.get(c['key']) or []
-        items = _catalog_normalize_items(raw_items, tmdb_map, real_ids)
+        items = _catalog_normalize_items(raw_items, tmdb_map, real_ids, real_title_years)
         categories.append({
             'key': c['key'],
             'title': c['title'],
@@ -1879,7 +1918,8 @@ def get_catalog_category_page(category_key: str, page: int = 1) -> Dict[str, Any
                 'items': [], 'has_more': False, 'page': page}
     page = max(1, int(page or 1))
     raw_items = _catalog_fetch_raw(cat['source'], page=page)
-    items = _catalog_normalize_items(raw_items, real_ids=_get_catalog_real_library_ids())
+    real_ids, real_title_years = _get_catalog_real_library_info()
+    items = _catalog_normalize_items(raw_items, real_ids=real_ids, real_title_years=real_title_years)
     return {
         'success': True,
         'category': {'key': cat['key'], 'title': cat['title'], 'source': cat['source']},

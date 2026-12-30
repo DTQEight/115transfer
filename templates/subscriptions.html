@@ -608,6 +608,33 @@
         }));
     }
 
+    function buildMySubscriptionItems() {
+        const catalogMap = {};
+        _catalogRows.forEach(c => (c.items || []).forEach(it => {
+            if (it.tmdb_id && !catalogMap[it.tmdb_id]) catalogMap[it.tmdb_id] = it;
+        }));
+        const discMap = {};
+        _wallItems.forEach(d => { if (d.tmdb_id) discMap[d.tmdb_id] = d; });
+        return Object.values(_wallSubMap)
+            .sort((a, b) => (b.id || 0) - (a.id || 0))
+            .map(s => {
+                const found = catalogMap[s.tmdb_id] || discMap[s.tmdb_id] || _wallDiscMap[s.tmdb_id] || null;
+                return {
+                    key: 'sub:' + s.tmdb_id,
+                    tmdb_id: s.tmdb_id,
+                    douban_id: (found && found.douban_id) || '',
+                    media_type: (found && found.media_type) || 'movie',
+                    title: (found && found.title) || s.title || '',
+                    original_title: (found && found.original_title) || s.original_title || '',
+                    year: (found && found.year) || s.year || '',
+                    vote_average: (found && found.vote_average) || 0,
+                    poster_url: (found && found.poster_url) || '',
+                    detail_link: '',
+                    resolved: true,
+                };
+            });
+    }
+
     function updateCatalogFilterStats() {
         const seen = new Map();
         const addItems = (items) => {
@@ -618,6 +645,7 @@
         };
         _catalogRows.forEach(c => addItems(c.items || []));
         addItems(buildDiscoveryRowItems());
+        addItems(buildMySubscriptionItems());
         const allItems = Array.from(seen.values());
         const subCount = allItems.filter(it => it.tmdb_id && _wallSubMap[it.tmdb_id]).length;
         const elAll = document.getElementById('cntAll');
@@ -638,6 +666,18 @@
         let html = '';
         if (_catalogError && !_catalogRows.length) {
             html += '<div class="alert alert-warning small">' + escapeHtml(_catalogError) + '</div>';
+        }
+        if (_wallFilter !== 'unsub') {
+            const mySubItems = buildMySubscriptionItems();
+            if (mySubItems.length) {
+                html += '<div class="catalog-row">' +
+                    '<div class="catalog-row-header">' +
+                        '<div class="catalog-row-title">我的订阅</div>' +
+                        '<button class="btn btn-link btn-sm catalog-row-more p-0" type="button" onclick="openCatalogDetail(\'mysubs\')">更多 <i class="bi bi-chevron-right"></i></button>' +
+                    '</div>' +
+                    '<div class="catalog-scroll">' + mySubItems.slice(0, 20).map(catalogCardHtml).join('') + '</div>' +
+                    '</div>';
+            }
         }
         _catalogRows.forEach(cat => {
             let items = (cat.items || []).slice();
@@ -684,6 +724,15 @@
         _searchMode = false;
         _categoryDetailKey = key;
         if (key === 'discovery') {
+            applyWallView();
+            return;
+        }
+        if (key === 'mysubs') {
+            document.getElementById('catDetailTitle').textContent = '我的订阅';
+            _catDetailItems = buildMySubscriptionItems();
+            _catDetailPage = 1;
+            _catDetailHasMore = false;
+            _catDetailLoading = false;
             applyWallView();
             return;
         }
@@ -762,7 +811,7 @@
 
     async function loadMoreCategory() {
         if (_catDetailLoading) return;
-        if (_categoryDetailKey === 'discovery') return;
+        if (_categoryDetailKey === 'discovery' || _categoryDetailKey === 'mysubs') return;
         const btn = document.getElementById('btnCatDetailMore');
         if (btn) btn.disabled = true;
         await loadCategoryDetailPage(_catDetailPage + 1, false);
@@ -971,6 +1020,9 @@
                 _catalogError = (catR && catR.message) || '获取 MP 分类失败';
             }
             _catalogLoading = false;
+            if (_categoryDetailKey === 'mysubs') {
+                _catDetailItems = buildMySubscriptionItems();
+            }
             applyWallView();
         } catch (e) {
             _catalogLoading = false;
